@@ -599,7 +599,7 @@
       if (!tempExecToolbar) return;
       var stash = document.getElementById('tempExecToolbarStash');
       var aiSlot = tempExecToolbar.querySelector('#tempExecAiGenSlot');
-      var xmindSlot = tempExecToolbar.querySelector('#tempExecXmindSlot');
+      var xmindSlot = document.getElementById('tempExecXmindSlot');
       var changeSlot = tempExecToolbar.querySelector('#tempExecCaseLibraryChangeBeforeNavSlot');
       var exportSlot = tempExecToolbar.querySelector('#tempExecExportSlot');
       if (tempExecAiGenBtn && aiSlot && tempExecAiGenBtn.parentNode !== aiSlot) {
@@ -674,11 +674,11 @@
       }, 320);
     }
 
-    function queueExecCasePatchForItem(item, patch) {
+    function queueExecCasePatchForItem(item, patch, options) {
       if (!item || !patch || typeof patch !== 'object') return;
       var caseId = item.execCaseId || item.id;
       if (caseId) {
-        queueExecCasePatch(caseId, patch);
+        queueExecCasePatch(caseId, patch, options);
         return;
       }
       var tempId = item._tempId ? String(item._tempId) : '';
@@ -3516,7 +3516,6 @@
                   '<span>易漏用例参考</span>' +
                 '</label>' +
                 '<div class="toolbar-ai-slot" id="tempExecAiGenSlot"></div>' +
-                '<div class="toolbar-xmind-slot" id="tempExecXmindSlot"></div>' +
                 '<div class="toolbar-export" id="tempExecExportSlot"></div>' +
               '</div>' +
             '</div>' +
@@ -9022,6 +9021,56 @@
       renderTempVersionGrid();
     }
 
+    // XMind 按明确的用例/子项批量执行，不继承列表勾选，整批只持久化和重绘一次。
+    function updateTempExecExecutionResults(fileId, targets, value, options) {
+      var file = getTempExecFile(fileId);
+      if (!file || !Array.isArray(targets) || !targets.length) return 0;
+      if (tempExecResultOptions.indexOf(value) === -1) throw new Error('无效的执行结果');
+      var seen = new Set();
+      var updates = targets.map(function(target) {
+        var index = target && target.index;
+        var item = Number.isInteger(index) && file.cases ? file.cases[index] : null;
+        if (!item || item !== target.item) throw new Error('用例已变化，请重新选择节点');
+        var detail = null;
+        if (file.reuseEnabled) {
+          detail = (Array.isArray(item.reuseDetails) ? item.reuseDetails : []).find(function(entry) {
+            return entry && String(entry.id) === String(target.detailId);
+          });
+          if (!detail || isReuseDetailRemoved(detail)) throw new Error('复用子项已变化，请重新选择子项');
+        } else if (target.detailId) {
+          throw new Error('复用模式已变化，请重新打开 XMind');
+        }
+        var key = String(index) + ':' + (detail ? String(detail.id) : '');
+        if (seen.has(key)) return null;
+        seen.add(key);
+        return { item: item, detail: detail };
+      }).filter(Boolean);
+      var changedItems = new Set();
+      updates.forEach(function(update) {
+        if (update.detail) {
+          update.detail.status = value;
+          clearReuseDetailAutoStatus(update.detail);
+          update.item.actual = resolveReuseAggregateStatus(update.item.reuseDetails);
+        } else {
+          update.item.actual = value;
+        }
+        changedItems.add(update.item);
+      });
+      if (isDbMode()) {
+        changedItems.forEach(function(item) {
+          var patch = { status: item.actual };
+          if (file.reuseEnabled) patch.reuse_details = item.reuseDetails;
+          queueExecCasePatchForItem(item, patch, options);
+        });
+      }
+      persistTempExecState();
+      state.tempExecPreserveScrollOnce = true;
+      renderTempExecView();
+      renderTempExecNav();
+      renderTempVersionGrid();
+      return updates.length;
+    }
+
     function updateTempExecRemark(fileId, index, value) {
       var file = getTempExecFile(fileId);
       if (!file || !file.cases[index]) return;
@@ -10913,6 +10962,7 @@
       getTempExecFilesByRequirement: getTempExecFilesByRequirement,
       setTempExecActive: setTempExecActive,
       updateTempExecResult: updateTempExecResult,
+      updateTempExecExecutionResults: updateTempExecExecutionResults,
       updateTempExecRemark: updateTempExecRemark,
       pushTempExecUndo: pushTempExecUndo,
       clearTempExecUndo: clearTempExecUndo,

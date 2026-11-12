@@ -117,6 +117,11 @@
     var tempExecAiDedupeResultMap = {};
     var tempExecXmindDrawer = null;
     var tempExecXmindMindInstance = null;
+    var tempExecXmindExecution = null;
+    var tempExecXmindNavigation = null;
+    var tempExecXmindFileId = '';
+    var tempExecXmindRenderSeq = 0;
+    var tempExecXmindViewStates = new Map();
     var tempExecXmindThemeObserver = null;
     var tempExecXmindLocateTimer = 0;
     var tempExecXmindLocateTarget = null;
@@ -260,6 +265,13 @@
         },
         onClose: function() {
           disableTempExecXmindGestureGuard();
+          tempExecXmindRenderSeq += 1;
+          if (tempExecXmindNavigation) tempExecXmindNavigation.destroy();
+          tempExecXmindNavigation = null;
+          tempExecXmindFileId = '';
+          tempExecXmindViewStates.clear();
+          if (tempExecXmindExecution) tempExecXmindExecution.destroy();
+          tempExecXmindExecution = null;
           if (tempExecXmindThemeObserver && typeof tempExecXmindThemeObserver.disconnect === 'function') {
             tempExecXmindThemeObserver.disconnect();
           }
@@ -707,15 +719,20 @@
         : '';
     }
 
-    async function openTempExecXmindStructure() {
+    async function openTempExecXmindStructure(options) {
+      var opts = options || {};
+      var renderSeq = ++tempExecXmindRenderSeq;
       var mindApi = await ensureMindElixirApiReady();
+      if (renderSeq !== tempExecXmindRenderSeq) return;
+      if (opts.keepOpen && (!tempExecXmindDrawer || !tempExecXmindDrawer.element.classList.contains('open'))) return;
       if (!mindApi || typeof mindApi.buildMindDataFromCases !== 'function' || typeof mindApi.renderMindMap !== 'function') {
         setStatus(tempExecStatus, 'XMind 结构渲染依赖未就绪', 'err');
         return;
       }
       var active = api && typeof api.getTempExecFile === 'function' ? api.getTempExecFile(state.tempExecActiveId) : null;
       var list = active && Array.isArray(active.cases) ? active.cases : [];
-      if (!active || !list.length) {
+      if (!active || (!list.length && !opts.keepOpen)) {
+        if (opts.keepOpen && tempExecXmindDrawer) tempExecXmindDrawer.close();
         setStatus(tempExecStatus, '当前用例无可展示内容', 'warn');
         return;
       }
@@ -732,7 +749,19 @@
         return;
       }
 
-      drawer.open();
+      if (!drawer.element.classList.contains('open')) drawer.open();
+      var drawerFullscreen = drawer.element.classList.contains('xmind-drawer-fullscreen');
+      var focusScrollTop = tempExecXmindNavigation ? tempExecXmindNavigation.getScrollTop() : 0;
+      var focusCollapsed = tempExecXmindNavigation ? tempExecXmindNavigation.isCollapsed() : false;
+      if (tempExecXmindMindInstance && drawerFullscreen) tempExecXmindMindInstance.__tapPreserveDrawerFullscreenOnDestroy = true;
+      if (tempExecXmindNavigation) tempExecXmindNavigation.destroy();
+      tempExecXmindNavigation = null;
+      if (tempExecXmindExecution) {
+        tempExecXmindViewStates.set(tempExecXmindFileId, tempExecXmindExecution.getViewState());
+        tempExecXmindExecution.destroy();
+      }
+      tempExecXmindExecution = null;
+      tempExecXmindFileId = String(active.id);
       setXmindDrawerBodyViewerMode(true);
       xmindStructureDrawerBody.innerHTML = '<div class="xmind-structure-viewer" id="tempExecXmindStructureViewer"></div>';
       var container = document.getElementById('tempExecXmindStructureViewer');
@@ -748,20 +777,52 @@
       });
       var mindDirection = resolveTempExecXmindDirection(list);
       try {
+        tempExecXmindExecution = window.app.tempExecXmindExecution.create({
+          container: container,
+          fileId: active.id,
+          api: api,
+          mindApi: mindApi,
+          escapeHtml: escapeHtml,
+          initialState: {
+            executing: opts.keepExecution === true,
+            selectedKey: (tempExecXmindViewStates.get(tempExecXmindFileId) || {}).selectedKey || '',
+          },
+          showToast: utils && typeof utils.showCenterToast === 'function' ? utils.showCenterToast : null,
+        });
         tempExecXmindMindInstance = mindApi.renderMindMap(container, mindData, {
           instance: tempExecXmindMindInstance,
+          initialDrawerState: { fullscreen: drawerFullscreen },
           direction: mindDirection,
           initialCenterNodeId: resolveTempExecMindRootNodeId(mindData),
           enableCustomBoxSelection: true,
           onExportXmind: triggerTempExecXmindExport,
           editableSessionKey: 'tap-temp-exec-xmind-edit-' + String(active.id || state.tempExecActiveId || ''),
+          restoreEditSession: opts.keepExecution !== true,
           onSaveCases: saveTempExecXmindCases,
+          preserveActualNodes: tempExecXmindExecution.isExecuting,
+          getNodeActions: tempExecXmindExecution.getNodeActions,
+          onNodeAction: tempExecXmindExecution.onNodeAction,
+          onEditStateChange: function(editState) {
+            if (tempExecXmindExecution) tempExecXmindExecution.onEditStateChange(editState);
+            if (tempExecXmindNavigation) tempExecXmindNavigation.onEditStateChange(editState);
+          },
           onNodeDblClickLocate: function(payload) {
+            if (tempExecXmindExecution && tempExecXmindExecution.isExecuting()) return;
             if (!payload || !Array.isArray(payload.path)) return;
             locateTempExecCaseFromXmind(active, payload.path, mindApi);
           },
           openConfirmDrawer: openConfirmDrawer,
           showToast: utils && typeof utils.showCenterToast === 'function' ? utils.showCenterToast : null,
+        });
+        tempExecXmindExecution.attach(tempExecXmindMindInstance);
+        tempExecXmindNavigation = window.app.tempExecXmindNavigation.create({
+          container: container,
+          state: state,
+          api: api,
+          escapeHtml: escapeHtml,
+          scrollTop: focusScrollTop,
+          collapsed: focusCollapsed,
+          onLayout: tempExecXmindExecution.syncPanelPosition,
         });
         bindTempExecXmindThemeSync(mindApi);
       } catch (err) {
@@ -6010,9 +6071,13 @@
     syncImportConfirmState();
     state.onTempExecActiveChange = function() {
       syncTempExecAiGenContext();
+      if (tempExecXmindDrawer && tempExecXmindDrawer.element.classList.contains('open') && tempExecXmindFileId !== String(state.tempExecActiveId || '')) {
+        openTempExecXmindStructure({ keepOpen: true, keepExecution: tempExecXmindExecution && tempExecXmindExecution.isExecuting() });
+      }
     };
     state.onTempExecFocusChange = function() {
       syncTempExecAiGenAssignEntryBadge();
+      if (tempExecXmindNavigation) tempExecXmindNavigation.render();
     };
     syncTempExecAiGenContext();
     syncTempExecAiGenAssignEntryBadge();

@@ -349,20 +349,23 @@
   <div class="case-exec-sticky-header workspace-sticky-header" id="tempExecStickyHeader">
     <header class="case-exec-content-header workspace-content-header hidden" data-tab-section="tempexec">
       <span class="case-exec-section-nav-toggle-host workspace-section-nav-toggle-host" id="caseExecSectionNavToggleHost"></span>
-      <h1 id="tempExecContextTitle" aria-live="polite" aria-atomic="true">
-        <span class="case-exec-context-part project"><span class="label">项目</span> <strong class="value">未选择</strong></span>
-        <span class="case-exec-context-separator" aria-hidden="true"> / </span>
-        <span class="case-exec-context-part version"><span class="label">版本</span> <strong class="value">未选择</strong></span>
-        <span class="case-exec-context-separator" aria-hidden="true"> / </span>
-        <span class="case-exec-context-part case"><span class="label">用例</span> <strong class="value">暂无执行用例</strong></span>
-      </h1>
+      <div class="case-exec-context-leading">
+        <h1 id="tempExecContextTitle" aria-live="polite" aria-atomic="true">
+          <span class="case-exec-context-part project"><span class="label">项目</span> <strong class="value">未选择</strong></span>
+          <span class="case-exec-context-separator" aria-hidden="true"> / </span>
+          <span class="case-exec-context-part version"><span class="label">版本</span> <strong class="value">未选择</strong></span>
+          <span class="case-exec-context-separator" aria-hidden="true"> / </span>
+          <span class="case-exec-context-part case"><span class="label">用例</span> <strong class="value">暂无执行用例</strong></span>
+        </h1>
+        <div class="toolbar-xmind-slot" id="tempExecXmindSlot"></div>
+      </div>
     </header>
     <section class="card hidden temp-exec-toolbar-card" id="tempExecToolbarCard" data-tab-section="tempexec">
       <div class="card-body">
         <div class="temp-exec-toolbar" id="tempExecToolbar"></div>
         <div class="temp-exec-toolbar-stash hidden" id="tempExecToolbarStash">
           <button class="primary case-library-ai-gen-inline temp-exec-ai-gen-btn" disabled id="tempExecAiGenBtn">AI 用例生成</button>
-          <button class="secondary xmind-view-highlight-btn" disabled id="tempExecXmindViewBtn" type="button">XMind结构展示</button>
+          <button class="secondary xmind-view-highlight-btn" disabled id="tempExecXmindViewBtn" type="button">XMind视图执行</button>
           <button class="secondary case-library-changes-btn" disabled="" id="tempExecCaseLibraryChangesBtn">用例变更</button>
           <button class="secondary" disabled="" id="exportTempExecXmindBtn">导出XMind</button>
           <button class="secondary" disabled="" id="exportTempExecCasesXmindBtn">导出XMind（无结果）</button>
@@ -1218,6 +1221,8 @@
 <script src="./scripts/modules/casePageAiGenPrep.js" defer></script>
 <script src="./scripts/handlers/layoutHandlers.js" defer></script>
 <script src="./scripts/modules/xmindCasegen.js" defer></script>
+<script src="./scripts/modules/tempExecXmindExecution.js" defer></script>
+<script src="./scripts/modules/tempExecXmindNavigation.js" defer></script>
 <script src="./scripts/modules/tempexec.js" defer></script>
 <script src="./scripts/modules/caseLibrary.js" defer></script>
 <script src="./scripts/modules/caseArchive.js" defer></script>

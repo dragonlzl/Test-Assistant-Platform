@@ -1121,6 +1121,7 @@
             id: actionId,
             label: item.label === undefined || item.label === null ? actionId : String(item.label),
             disabled: item.disabled === true,
+            executionStatus: ['通过', '阻塞', '失败', '不适用', '未执行'].indexOf(item.executionStatus) !== -1 ? item.executionStatus : '',
           };
         }).filter(Boolean);
       }
@@ -1204,7 +1205,7 @@
       function persistEditSession() {
         if (!editableSessionKey) return;
         if (!editing) {
-          clearMindEditSession(editableSessionKey);
+          if (opts.restoreEditSession !== false) clearMindEditSession(editableSessionKey);
           return;
         }
         var currentData = getCurrentMindData();
@@ -1960,7 +1961,8 @@
       }
 
       function shouldPreserveActualSelectionNode(options) {
-        return editing === true || Boolean(options && options.preserveActualNodes === true);
+        return editing === true || Boolean(options && options.preserveActualNodes === true)
+          || Boolean(opts && typeof opts.preserveActualNodes === 'function' && opts.preserveActualNodes());
       }
 
       function resolveSelectionNode(node, options) {
@@ -2425,7 +2427,8 @@
           var disabledAttr = item && item.disabled ? ' disabled' : '';
           var label = item && item.label ? String(item.label) : '';
           var actionId = item && item.id ? String(item.id) : '';
-          return '<button type="button" class="xmind-node-context-menu-btn" data-mind-node-menu="' + actionId + '"' + disabledAttr + '>' + label + '</button>';
+          var statusAttr = item && item.executionStatus ? ' data-execution-status="' + item.executionStatus + '"' : '';
+          return '<button type="button" class="xmind-node-context-menu-btn" data-mind-node-menu="' + actionId + '"' + statusAttr + disabledAttr + '>' + label + '</button>';
         }).join('');
         menu.style.left = '0px';
         menu.style.top = '0px';
@@ -3892,7 +3895,7 @@
           setDrawerFullscreen(false);
           return;
         }
-        if (controlsEl && controlsEl.contains && controlsEl.contains(e.target)) return;
+        if (isEventInsideMindControls(eventTarget)) return;
         var lower = e.key ? String(e.key).toLowerCase() : '';
 
         if (!editing) {
@@ -6079,7 +6082,7 @@
       if (!canvasEl) throw new Error('思维导图画布初始化失败');
 
       var sessionKey = opts && opts.editableSessionKey ? String(opts.editableSessionKey) : '';
-      var restoredSession = sessionKey ? readMindEditSession(sessionKey) : null;
+      var restoredSession = sessionKey && opts.restoreEditSession !== false ? readMindEditSession(sessionKey) : null;
       var restoredCurrent = restoredSession && restoredSession.currentData && restoredSession.currentData.nodeData
         ? cloneMindDataObject(restoredSession.currentData)
         : null;

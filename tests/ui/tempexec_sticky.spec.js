@@ -49,7 +49,7 @@ test.describe('执行视图页面内导航布局', () => {
     });
   });
 
-  test('页面内导航与操作工具条保持粘顶', async ({ page }) => {
+  test('页面内导航与操作工具条保持粘顶', async ({ page }, testInfo) => {
     await page.click('[data-group="cases"]');
     await page.click('[data-tab-btn="tempexec"]');
     await page.waitForFunction(() => window.app && window.app.state);
@@ -93,6 +93,8 @@ test.describe('执行视图页面内导航布局', () => {
       }
       return {
         header: rect('.case-exec-content-header'),
+        caseName: rect('#tempExecContextTitle .case .value'),
+        xmind: rect('#tempExecXmindViewBtn'),
         actions: rect('#tempExecToolbar .toolbar-current-actions'),
         search: rect('#tempExecToolbar .toolbar-search'),
         change: rect('#tempExecCaseLibraryChangesBtn'),
@@ -105,6 +107,10 @@ test.describe('执行视图页面内导航布局', () => {
     expect(toolbarLayout.actions.bottom).toBeLessThanOrEqual(toolbarLayout.header.bottom + 1);
     expect(Math.abs(toolbarLayout.actions.right - toolbarLayout.header.right)).toBeLessThanOrEqual(20);
     expect(toolbarLayout.search.top).toBeGreaterThanOrEqual(toolbarLayout.header.bottom - 1);
+    expect(toolbarLayout.xmind.left - toolbarLayout.caseName.right).toBeGreaterThanOrEqual(8);
+    expect(toolbarLayout.xmind.left - toolbarLayout.caseName.right).toBeLessThanOrEqual(24);
+    expect(Math.abs(toolbarLayout.xmind.centerY - toolbarLayout.caseName.centerY)).toBeLessThanOrEqual(2);
+    expect(toolbarLayout.xmind.right).toBeLessThanOrEqual(toolbarLayout.actions.left);
     expect(toolbarLayout.change.right).toBeLessThanOrEqual(toolbarLayout.nav.left + 1);
     expect(toolbarLayout.more.left).toBeGreaterThan(toolbarLayout.nav.left);
     expect(toolbarLayout.status.tagName).toBe('BUTTON');
@@ -112,10 +118,13 @@ test.describe('执行视图页面内导航布局', () => {
 
     const moreToggle = page.getByRole('button', { name: '更多操作' });
     await expect(page.locator('#tempExecMoreMenu')).toBeHidden();
+    await expect(page.locator('.case-exec-content-header #tempExecXmindSlot #tempExecXmindViewBtn')).toBeVisible();
+    await expect(page.locator('#tempExecXmindViewBtn')).toHaveText('XMind视图执行');
+    await page.locator('#tempExecStickyHeader').screenshot({ path: testInfo.outputPath('xmind-entry-beside-case-name.png') });
     await moreToggle.click();
     await expect(moreToggle).toHaveAttribute('aria-expanded', 'true');
     await expect(page.locator('#tempExecMoreMenu')).toBeVisible();
-    await expect(page.locator('#tempExecMoreMenu button')).toHaveCount(4);
+    await expect(page.locator('#tempExecMoreMenu button')).toHaveCount(3);
     await expect(page.locator('#tempExecMoreMenu [data-temp-reuse-toggle]')).toHaveCount(1);
     await expect(page.locator('#tempExecMoreMenu [data-temp-missing-reminder-toggle]')).toHaveCount(1);
     const menuItemStyles = await page.locator('#tempExecMoreMenu').evaluate((menu) => {

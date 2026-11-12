@@ -315,7 +315,7 @@ async function findStructureCanvasBlankPoint(page, viewerSelector) {
         var y = rect.top + (rect.height * rows[ri]);
         var stack = document.elementsFromPoint(x, y) || [];
         var blocked = stack.some(function(el) {
-          return Boolean(el && el.closest && el.closest('me-tpc'));
+          return Boolean(el && el.closest && el.closest('me-tpc, [data-mind-controls]'));
         });
         if (!blocked) {
           return { x: x, y: y };
