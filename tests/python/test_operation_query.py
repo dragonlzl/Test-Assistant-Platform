@@ -2,6 +2,7 @@
 import json
 import sqlite3
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 
 import test_mcp_service as harness
@@ -23,7 +24,7 @@ class OperationQueryTest(unittest.TestCase):
         self.now = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=1)
 
     def seed(self, action, detail, created_at=None, target_id=None, result='success', count=1):
-        with sqlite3.connect(self.client.db_file) as db:
+        with closing(sqlite3.connect(self.client.db_file)) as db, db:
             ids = []
             for _ in range(count):
                 cur = db.execute('INSERT INTO operation_logs(user_id,action,target_type,target_id,result,detail,created_at) VALUES(?,?,?,?,?,?,?)',
@@ -90,6 +91,8 @@ class OperationQueryTest(unittest.TestCase):
         self.seed('update_missing_case_item', {})
         self.seed('update_exec_case', {'exec_set_id': 9, 'module': 'm', 'title': 'c', 'changed_fields': ['status'], 'status': '通过'}, count=4)
         self.seed('update_exec_case', {'result_only': True, 'changed_fields': ['status'], 'status': '通过'}, target_id=22, count=2)
+        self.seed('update_exec_case', {'links_only': True, 'result_only': False,
+                                      'changed_fields': ['defect_links']}, target_id=23)
         self.seed('archive_exec_set', {'actual_result_count': 10})
         result = self.api('ops/summary', 'POST', {'user_ids': [self.client.user], 'view': 'contribution'})
         self.assertEqual({r['key']: r['count'] for r in result['items']}, {'import': 3, 'add': 4, 'delete': 5, 'edit': 1})
@@ -116,7 +119,7 @@ class OperationQueryTest(unittest.TestCase):
 
     def test_query_indexes_and_legacy_endpoint_compatibility(self):
         self.seed('login', {'name':'legacy'})
-        with sqlite3.connect(self.client.db_file) as db:
+        with closing(sqlite3.connect(self.client.db_file)) as db:
             indexes = {r[1] for r in db.execute('pragma index_list(operation_logs)')}
             self.assertTrue({'ix_ops_time_id','ix_ops_user_time_id','ix_ops_action_time_id','ix_ops_target_time_id'} <= indexes)
             plan = str(db.execute('EXPLAIN QUERY PLAN SELECT id FROM operation_logs WHERE user_id=? AND created_at>=? ORDER BY created_at DESC,id DESC LIMIT 21',

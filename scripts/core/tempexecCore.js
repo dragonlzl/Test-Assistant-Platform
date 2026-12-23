@@ -645,6 +645,8 @@
 
     var execCasePatchTimers = {};
     var execCasePatchQueue = {};
+    var execCasePatchCallbacks = {};
+    var execCasePatchInFlight = {};
     var pendingExecCasePatchByTempId = {};
 
     function queueExecCasePatch(execCaseId, patch, options) {
@@ -654,22 +656,43 @@
       Object.keys(patch).forEach(function(key) {
         execCasePatchQueue[execCaseId][key] = patch[key];
       });
+      if (options) {
+        if (!execCasePatchCallbacks[execCaseId]) execCasePatchCallbacks[execCaseId] = [];
+        execCasePatchCallbacks[execCaseId].push(options);
+      }
       if (execCasePatchTimers[execCaseId]) clearTimeout(execCasePatchTimers[execCaseId]);
       execCasePatchTimers[execCaseId] = setTimeout(function() {
         var payload = execCasePatchQueue[execCaseId] || null;
+        var callbacks = execCasePatchCallbacks[execCaseId] || [];
         delete execCasePatchQueue[execCaseId];
+        delete execCasePatchCallbacks[execCaseId];
         delete execCasePatchTimers[execCaseId];
         if (!payload) return;
         var client = getApiClient();
-        if (!client || typeof client.updateExecCase !== 'function') return;
-        client.updateExecCase(execCaseId, payload).catch(function(err) {
+        // 同一用例的合并 PATCH 按顺序提交，防止子项结果和链接相互覆盖。
+        payload = JSON.parse(JSON.stringify(payload));
+        var previous = execCasePatchInFlight[execCaseId] || Promise.resolve();
+        var request = previous.catch(function() {}).then(function() {
+          if (!client || typeof client.updateExecCase !== 'function') throw new Error('执行数据保存接口不可用');
+          return client.updateExecCase(execCaseId, payload);
+        });
+        execCasePatchInFlight[execCaseId] = request;
+        request.then(function() {
+          callbacks.forEach(function(callback) {
+            if (typeof callback.onSaved === 'function') callback.onSaved();
+          });
+        }).catch(function(err) {
           if (tempExecStatus) {
             var msg = err && err.message ? err.message : '执行数据保存失败';
             setStatus(tempExecStatus, msg, 'err');
           }
-          if (options && typeof options.onError === 'function') {
-            try { options.onError(err); } catch (e) {}
-          }
+          callbacks.forEach(function(callback) {
+            if (typeof callback.onError === 'function') {
+              try { callback.onError(err); } catch (e) {}
+            }
+          });
+        }).then(function() {
+          if (execCasePatchInFlight[execCaseId] === request) delete execCasePatchInFlight[execCaseId];
         });
       }, 320);
     }
@@ -967,6 +990,7 @@
           var statusOriginProfile = detail && detail.statusOriginProfile ? String(detail.statusOriginProfile).trim() : '';
           if (statusOrigin) normalized.statusOrigin = statusOrigin;
           if (statusOriginProfile) normalized.statusOriginProfile = statusOriginProfile;
+          if (detail && Array.isArray(detail.defectLinks)) normalized.defectLinks = normalizeDefectLinks(detail.defectLinks);
           return normalized;
         })
         .filter(Boolean);
@@ -1023,6 +1047,7 @@
         actual: item && item.actual ? item.actual : '未执行',
         remark: item && item.remark ? item.remark : '',
         aiOperations: item && Array.isArray(item.aiOperations) ? item.aiOperations.slice() : [],
+        aiExecutionDetailIds: item && Array.isArray(item.aiExecutionDetailIds) ? item.aiExecutionDetailIds.slice() : [],
         reuseDetails: normalizeReuseDetails(item && item.reuseDetails),
         defectLinks: normalizeDefectLinks(item && item.defectLinks),
       };
@@ -1120,6 +1145,7 @@
             expected: item.expected,
             actual: item.actual,
             aiOperations: Array.isArray(item.aiOperations) ? item.aiOperations.slice() : [],
+            aiExecutionDetailIds: Array.isArray(item.aiExecutionDetailIds) ? item.aiExecutionDetailIds.slice() : [],
             remark: item.remark,
             reuseDetails: Array.isArray(item.reuseDetails)
               ? item.reuseDetails.map(function(detail) {
@@ -1133,6 +1159,7 @@
                 };
                 if (detail && detail.statusOrigin) normalizedDetail.statusOrigin = detail.statusOrigin;
                 if (detail && detail.statusOriginProfile) normalizedDetail.statusOriginProfile = detail.statusOriginProfile;
+                if (detail && Array.isArray(detail.defectLinks)) normalizedDetail.defectLinks = normalizeDefectLinks(detail.defectLinks);
                 return normalizedDetail;
               })
               : [],
@@ -2371,6 +2398,89 @@
       return caseItem.defectLinks;
     }
 
+    function hasTempExecReuseLinks(caseItem) {
+      return (caseItem && Array.isArray(caseItem.reuseDetails) ? caseItem.reuseDetails : []).some(function(detail) {
+        return detail && !isReuseDetailRemoved(detail) && Array.isArray(detail.defectLinks) && detail.defectLinks.some(function(link) {
+          return link && String(link.url || '').trim();
+        });
+      });
+    }
+
+    function normalizeTempExecResultLinkUrl(value) {
+      var text = String(value || '').trim();
+      if (!text || /\s/.test(text)) return '';
+      if (!/^[a-z][a-z0-9+.-]*:/i.test(text)) text = 'https://' + text;
+      try {
+        var url = new URL(text);
+        return (url.protocol === 'https:' || url.protocol === 'http:') && url.hostname ? url.href : '';
+      } catch (error) {
+        return '';
+      }
+    }
+
+    // 链接始终定位到打开时的用例和子项，不借用列表勾选或当前导图子项。
+    function getTempExecResultLinks(fileId, target) {
+      var file = getTempExecFile(fileId);
+      var item = file && target && Number.isInteger(target.index) && file.cases ? file.cases[target.index] : null;
+      if (!item || item !== target.item) throw new Error('用例已变化，请关闭面板后重新选择');
+      if (target.reuseEnabled !== Boolean(file.reuseEnabled)) throw new Error('复用模式已变化，请重新打开链接面板');
+      var owner = item;
+      var label = file.reuseEnabled ? '用例通用链接' : '当前用例';
+      if (file.reuseEnabled && !target.common) {
+        owner = (Array.isArray(item.reuseDetails) ? item.reuseDetails : []).find(function(detail) {
+          return detail && String(detail.id) === String(target.detailId) && !isReuseDetailRemoved(detail);
+        });
+        if (!owner) throw new Error('复用子项已移除，请重新选择');
+        label = owner.text || '未命名子项';
+      } else if (target.detailId) {
+        throw new Error('复用子项已变化，请重新打开链接面板');
+      }
+      return {
+        owner: owner,
+        label: label,
+        status: owner === item ? item.actual : owner.status,
+        links: (Array.isArray(owner.defectLinks) ? owner.defectLinks : []).filter(Boolean).map(function(link) {
+          return { id: link.id ? String(link.id) : '', url: String(link.url || '') };
+        }),
+      };
+    }
+
+    function saveTempExecResultLinks(fileId, target, links, originalLinks) {
+      var context = getTempExecResultLinks(fileId, target);
+      if (JSON.stringify(context.links) !== JSON.stringify(originalLinks)) throw new Error('链接已被其他操作修改，请重新打开面板后编辑');
+      if (isDbMode() && !(target.item.execCaseId || target.item.id)) throw new Error('用例尚未创建完成，请稍后重试');
+      var nextLinks = (Array.isArray(links) ? links : []).filter(function(link) {
+        return link && String(link.url || '').trim();
+      }).map(function(link, index) {
+        var url = String(link.url).trim();
+        if (!normalizeTempExecResultLinkUrl(url)) throw new Error('第 ' + (index + 1) + ' 条链接无效，请输入 http 或 https 链接');
+        return { id: link.id || generateDefectLinkId() + '-' + index, url: url };
+      });
+      var oldLinks = context.owner.defectLinks;
+      context.owner.defectLinks = nextLinks;
+      var item = target.item;
+      var patch = context.owner === item ? { defect_links: nextLinks } : { reuse_details: item.reuseDetails };
+      function repaint() {
+        persistTempExecState();
+        state.tempExecPreserveScrollOnce = true;
+        renderTempExecView();
+      }
+      repaint();
+      if (!isDbMode()) return Promise.resolve();
+      return new Promise(function(resolve, reject) {
+        queueExecCasePatchForItem(item, patch, {
+          onSaved: resolve,
+          onError: function(error) {
+            if (context.owner.defectLinks === nextLinks) {
+              context.owner.defectLinks = oldLinks;
+              repaint();
+            }
+            reject(error);
+          },
+        });
+      });
+    }
+
     function addTempExecDefectLink(fileId, index) {
       var file = getTempExecFile(fileId);
       if (!file || !file.cases[index]) return;
@@ -2451,16 +2561,30 @@
 
     function toggleTempExecDefectPanel(fileId, indexes) {
       if (!fileId) return;
+      var file = getTempExecFile(fileId);
       var openSet = ensureTempExecDefectOpen(fileId);
       var list = Array.isArray(indexes) ? indexes : [indexes];
       var valid = list.map(function(idx) { return Number(idx); }).filter(function(idx) { return Number.isInteger(idx); });
       if (!valid.length) return;
       var shouldOpen = !valid.every(function(idx) { return openSet.has(idx); });
+      var openedReuse = [];
       valid.forEach(function(idx) {
         if (shouldOpen) openSet.add(idx);
         else openSet.delete(idx);
+        if (file && file.reuseEnabled && hasTempExecReuseLinks(file.cases && file.cases[idx])) {
+          var reuseOpenSet = ensureTempExecReuseOpen(fileId);
+          if (shouldOpen) {
+            reuseOpenSet.add(idx);
+            openedReuse.push(idx);
+          } else {
+            reuseOpenSet.delete(idx);
+          }
+          var placeholders = state.tempExecReusePlaceholders && state.tempExecReusePlaceholders[fileId];
+          if (placeholders) delete placeholders[String(idx)];
+        }
       });
       renderTempExecView();
+      return openedReuse;
     }
 
     function snapshotTempExecSearchFocus() {
@@ -7248,6 +7372,7 @@
         caseItemId: item.case_item_id || null,
         caseItemSourceId: item.case_item_source_id || null,
         aiOperations: Array.isArray(item.ai_operations) ? item.ai_operations.slice() : [],
+        aiExecutionDetailIds: Array.isArray(item.ai_execution_detail_ids) ? item.ai_execution_detail_ids.slice() : [],
         failureEvidence: Array.isArray(item.failure_evidence) ? item.failure_evidence.slice() : [],
         module: item.module || '',
         title: item.title || '',
@@ -10141,6 +10266,10 @@
             optionsHtml += tempExecResultOptions.map(function(opt) {
               return '<option value="' + opt + '" ' + (currentStatus === opt ? 'selected' : '') + '>' + opt + '</option>';
             }).join('');
+            var aiExecutionDetailIds = Array.isArray(caseItem.aiExecutionDetailIds) ? caseItem.aiExecutionDetailIds : [];
+            var aiExecutionTag = aiExecutionDetailIds.indexOf(String(detail.id)) !== -1
+              ? '<span class="reuse-ai-execution">' + window.app.utils.renderAiOperations(['executed']) + '</span>'
+              : '';
             return (
               '<div class="reuse-entry" data-detail="' + detail.id + '">' +
                 '<input class="reuse-input" data-temp-reuse-text="' + file.id + '" data-index="' + caseIndex + '" data-detail="' + detail.id + '" placeholder="输入测试项..." value="' + escapeHtml(detail.text || '') + '"/>' +
@@ -10148,13 +10277,57 @@
                 '<select class="status-select ' + statusClass + '" data-temp-reuse-status="' + file.id + '" data-index="' + caseIndex + '" data-detail="' + detail.id + '">' +
                   optionsHtml +
                 '</select>' +
+                aiExecutionTag +
                 renderFailureEvidenceButton(file, caseItem, caseIndex, detail.id) +
                 '<button type="button" class="reuse-remove" data-temp-reuse-remove="' + file.id + '" data-index="' + caseIndex + '" data-detail="' + detail.id + '" title="删除测试项">删除</button>' +
+                renderReuseResultLinks(file, caseIndex, detail) +
               '</div>'
             );
           }).join('') +
         '</div>'
       );
+    }
+
+    function renderReuseResultLinks(file, index, detail) {
+      var links = (Array.isArray(detail.defectLinks) ? detail.defectLinks : []).filter(function(link) {
+        return link && String(link.url || '').trim();
+      });
+      if (!links.length) return '';
+      return '<div class="reuse-result-links" aria-label="' + escapeHtml(detail.text || '未命名子项') + '的缺陷链接">'
+        + '<div class="reuse-result-links-heading"><span>缺陷链接 <b>' + links.length + '</b></span>'
+        + '<button type="button" class="reuse-result-links-edit" data-temp-result-links="' + escapeHtml(file.id) + '" data-index="' + index + '"'
+        + ' data-detail="' + escapeHtml(detail.id) + '" aria-label="编辑' + escapeHtml(detail.text || '未命名子项') + '的缺陷链接">编辑</button></div>'
+        + '<div class="reuse-result-link-items">' + links.map(function(link) {
+          var url = String(link.url).trim();
+          var href = normalizeTempExecResultLinkUrl(url);
+          return href ? '<a class="reuse-result-link" href="' + escapeHtml(href) + '" target="_blank" rel="noopener noreferrer" title="' + escapeHtml(url) + '"><span>' + escapeHtml(url) + '</span><span aria-hidden="true">↗</span></a>'
+            : '<span class="reuse-result-link is-invalid" title="' + escapeHtml(url) + '"><span>' + escapeHtml(url) + '</span></span>';
+        }).join('') + '</div></div>';
+    }
+
+    function syncTempExecResultLinkLabels(file, index) {
+      if (!tempExecView) return;
+      var item = file.cases[index];
+      Array.prototype.forEach.call(tempExecView.querySelectorAll('[data-temp-result-links]'), function(button) {
+        if (button.dataset.tempResultLinks !== String(file.id) || button.dataset.index !== String(index)) return;
+        var detail = (Array.isArray(item.reuseDetails) ? item.reuseDetails : []).find(function(entry) {
+          return entry && String(entry.id) === button.dataset.detail;
+        });
+        var name = detail ? detail.text || '未命名子项' : '用例通用链接';
+        button.setAttribute('aria-label', '编辑' + name + '的缺陷链接');
+        var group = button.closest('.reuse-result-links');
+        if (group) group.setAttribute('aria-label', name + '的缺陷链接');
+      });
+    }
+
+    function renderResultLinksPanel(file, item, index) {
+      if (!file.reuseEnabled) {
+        return renderDefectLinks(item, file.id, index)
+          + '<button type="button" class="defect-add" data-temp-defect-add="' + file.id + '" data-index="' + index + '">＋ 添加链接</button>';
+      }
+      return '<div class="result-links-common"><strong>用例通用链接</strong>'
+        + (Array.isArray(item.defectLinks) && item.defectLinks.length ? renderDefectLinks(item, file.id, index) : '')
+        + '<button type="button" class="defect-add" data-temp-defect-add="' + file.id + '" data-index="' + index + '">＋ 添加通用链接</button></div>';
     }
 
     function renderDefectLinks(caseItem, fileId, caseIndex) {
@@ -10267,7 +10440,8 @@
         if (remarkOpen) remarkBtnClass.push('active');
         if (hasRemark) remarkBtnClass.push('filled');
         var defectOpen = defectOpenSet.has(idx);
-        var hasDefects = Array.isArray(item.defectLinks) && item.defectLinks.length;
+        var hasDefects = Boolean(Array.isArray(item.defectLinks) && item.defectLinks.length)
+          || (reuseEnabled && hasTempExecReuseLinks(item));
         var defectBtnClass = ['defect-toggle'];
         if (defectOpen) defectBtnClass.push('active');
         if (hasDefects) defectBtnClass.push('filled');
@@ -10355,7 +10529,10 @@
         var reuseActions = reuseEnabled
           ? (
             '<div class="reuse-actions">' +
-              '<button type="button" class="reuse-add" data-temp-reuse-add="' + file.id + '" data-index="' + idx + '">＋ 添加测试项</button>' +
+              '<div class="reuse-create-actions">' +
+                '<button type="button" class="reuse-add" data-temp-reuse-links="' + file.id + '" data-index="' + idx + '"' + ((Array.isArray(item.reuseDetails) ? item.reuseDetails : []).some(function(detail) { return detail && !isReuseDetailRemoved(detail); }) ? '' : ' disabled') + '>缺陷链接</button>' +
+                '<button type="button" class="reuse-add" data-temp-reuse-add="' + file.id + '" data-index="' + idx + '">＋ 添加测试项</button>' +
+              '</div>' +
               '<button type="button" class="reuse-sync" data-temp-reuse-sync="' + file.id + '" data-index="' + idx + '">同步结果</button>' +
             '</div>'
           )
@@ -10419,9 +10596,8 @@
           '</tr>' +
           '<tr class="defect-row ' + (defectOpen ? 'visible' : '') + '">' +
             '<td colspan="' + colCount + '">' +
-              '<div class="defect-panel" data-temp-defect-panel="' + file.id + '" data-index="' + idx + '">' +
-                renderDefectLinks(item, file.id, idx) +
-                '<button type="button" class="defect-add" data-temp-defect-add="' + file.id + '" data-index="' + idx + '">＋ 添加链接</button>' +
+              '<div class="defect-panel' + (reuseEnabled ? ' result-links-reuse-panel' : '') + '" data-temp-defect-panel="' + file.id + '" data-index="' + idx + '">' +
+                renderResultLinksPanel(file, item, idx) +
               '</div>' +
             '</td>' +
           '</tr>'
@@ -10739,6 +10915,7 @@
       if (!entry) return;
       if (isReuseDetailRemoved(entry)) return;
       entry.text = text || '';
+      syncTempExecResultLinkLabels(file, index);
       if (isDbMode()) {
         queueExecCasePatchForItem(targetCase, { reuse_details: targetCase.reuseDetails });
       }
@@ -10954,6 +11131,9 @@
       removeTempExecDefectLink: removeTempExecDefectLink,
       updateTempExecDefectLink: updateTempExecDefectLink,
       openTempExecDefectLink: openTempExecDefectLink,
+      getTempExecResultLinks: getTempExecResultLinks,
+      saveTempExecResultLinks: saveTempExecResultLinks,
+      normalizeTempExecResultLinkUrl: normalizeTempExecResultLinkUrl,
       toggleTempExecDefectPanel: toggleTempExecDefectPanel,
       applyTempExecSearch: applyTempExecSearch,
       setTempExecStatusFilter: setTempExecStatusFilter,

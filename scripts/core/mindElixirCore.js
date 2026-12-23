@@ -2593,9 +2593,10 @@
         return null;
       }
 
-      function resolveContextMenuPayload(nodeEl) {
+      function resolveContextMenuPayload(nodeEl, interactionTarget) {
         var nodeMeta = ensureActionContext(buildNodeMeta(nodeEl));
         if (!nodeMeta) return null;
+        nodeMeta.interactionTarget = interactionTarget || nodeEl;
         var customActions = getNodeActionsForMeta(nodeMeta);
         if (customActions.length) {
           return {
@@ -2843,7 +2844,7 @@
           }
         }
         var nodeEl = resolveContextMenuTargetNode(e.target);
-        var menuPayload = nodeEl ? resolveContextMenuPayload(nodeEl) : null;
+        var menuPayload = nodeEl ? resolveContextMenuPayload(nodeEl, e.target) : null;
         if (menuPayload && nodeEl && isNodeCurrentlySelected(nodeEl)) {
           showNodeContextMenu(e.clientX, e.clientY, menuPayload);
           if (e.preventDefault) e.preventDefault();
@@ -2920,7 +2921,7 @@
           }
         }
         var nodeEl = resolveContextMenuTargetNode(e.target);
-        var menuPayload = nodeEl ? resolveContextMenuPayload(nodeEl) : null;
+        var menuPayload = nodeEl ? resolveContextMenuPayload(nodeEl, e.target) : null;
         if (menuPayload && nodeEl && isNodeCurrentlySelected(nodeEl)) {
           focusViewerForKeyboard();
           if (e.preventDefault) e.preventDefault();

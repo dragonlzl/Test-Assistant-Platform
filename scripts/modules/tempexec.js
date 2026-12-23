@@ -8167,6 +8167,45 @@
 
     if (tempExecView && api.renderTempExecView) {
       tempExecView.addEventListener('click', function(e) {
+        var reuseLinksButton = e.target.closest('[data-temp-reuse-links]');
+        if (reuseLinksButton) {
+          e.preventDefault();
+          var reuseLinksFileId = reuseLinksButton.dataset.tempReuseLinks;
+          var reuseLinksFile = api.getTempExecFile(reuseLinksFileId);
+          var reuseLinksIndex = Number(reuseLinksButton.dataset.index);
+          var reuseLinksItem = reuseLinksFile && reuseLinksFile.cases[reuseLinksIndex];
+          if (reuseLinksFile && reuseLinksFile.reuseEnabled && reuseLinksItem) {
+            var reuseLinksTargets = (Array.isArray(reuseLinksItem.reuseDetails) ? reuseLinksItem.reuseDetails : []).filter(function(detail) {
+              return detail && !detail.removed;
+            }).map(function(detail) {
+              return { index: reuseLinksIndex, item: reuseLinksItem, detailId: detail.id, reuseEnabled: true };
+            });
+            window.app.tempExecResultLinks.open({ api: api, fileId: reuseLinksFileId, escapeHtml: escapeHtml, targets: reuseLinksTargets, targetKind: 'reuse' });
+          }
+          return;
+        }
+        var resultLinksButton = e.target.closest('[data-temp-result-links]');
+        if (resultLinksButton) {
+          e.preventDefault();
+          var resultFileId = resultLinksButton.dataset.tempResultLinks;
+          var resultFile = api.getTempExecFile(resultFileId);
+          var resultIndex = Number(resultLinksButton.dataset.index);
+          if (resultFile && resultFile.cases[resultIndex]) {
+            window.app.tempExecResultLinks.open({
+              api: api,
+              fileId: resultFileId,
+              escapeHtml: escapeHtml,
+              targets: [{
+                index: resultIndex,
+                item: resultFile.cases[resultIndex],
+                detailId: resultLinksButton.dataset.detail || null,
+                common: resultLinksButton.dataset.common === 'true',
+                reuseEnabled: Boolean(resultFile.reuseEnabled),
+              }],
+            });
+          }
+          return;
+        }
         var evidenceButton = e.target.closest('[data-temp-failure-evidence]');
         if (evidenceButton) {
           e.preventDefault();
@@ -8254,7 +8293,8 @@
           if (!Number.isNaN(dtIdx)) {
             var selection = api.ensureTempExecSelection(dtFileId);
             var targets = selection.size ? Array.from(selection) : [dtIdx];
-            api.toggleTempExecDefectPanel(dtFileId, targets);
+            var openedReuse = api.toggleTempExecDefectPanel(dtFileId, targets);
+            if (openedReuse && openedReuse.length) scheduleTempExecReusePanelHeightRecord(dtFileId, openedReuse);
           }
           return;
         }

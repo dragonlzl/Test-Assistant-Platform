@@ -14,10 +14,37 @@ def merge_ai_operations(*values):
     return [value for value in AI_OPERATIONS if value in found]
 
 
-def mark_ai_operation(db, row, operation):
+def content_ai_operations(*values):
+    """Only content provenance can travel through a shared library case."""
+    return [value for value in merge_ai_operations(*values) if value != "executed"]
+
+
+def inherit_ai_operations(own, source):
+    return merge_ai_operations(own, content_ai_operations(source))
+
+
+def sync_content_ai_operations(row, source):
+    flags = content_ai_operations(row.ai_operations, source.ai_operations)
+    row.ai_operations = inherit_ai_operations(row.ai_operations, flags)
+    source.ai_operations = flags
+
+
+def mark_ai_operation(db, row, operation, reuse_detail_ids=None):
     """Called only after a successful MCP mutation, inside its receipt transaction."""
     if operation not in AI_OPERATIONS:
         raise ValueError("Unknown AI operation")
+    if operation == "executed":
+        if not isinstance(row, models.ExecCase):
+            raise ValueError("AI execution belongs to an execution case")
+        row.ai_operations = merge_ai_operations(row.ai_operations, [operation])
+        ids = list(row.ai_execution_detail_ids or [])
+        for detail_id in reuse_detail_ids or []:
+            if detail_id and str(detail_id) not in ids:
+                ids.append(str(detail_id))
+        row.ai_execution_detail_ids = ids
+        row.updated_at = datetime.now(timezone.utc)
+        db.flush()
+        return
     if isinstance(row, models.CaseItem):
         source = row
     else:
@@ -32,10 +59,11 @@ def mark_ai_operation(db, row, operation):
             models.ExecCase.case_item_id == source.id,
             and_(models.ExecCase.case_item_source_id == source.id, models.ExecCase.created_at >= source.created_at),
         )).all()
-    flags = merge_ai_operations([operation], *[item.ai_operations for item in rows])
+    flags = content_ai_operations([operation], *[item.ai_operations for item in rows])
     now = datetime.now(timezone.utc)
     for item in rows:
-        if item.ai_operations != flags:
-            item.ai_operations = list(flags)
+        local_flags = inherit_ai_operations(item.ai_operations, flags) if isinstance(item, models.ExecCase) else flags
+        if item.ai_operations != local_flags:
+            item.ai_operations = list(local_flags)
             item.updated_at = now
     db.flush()

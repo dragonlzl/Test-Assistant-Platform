@@ -114,6 +114,326 @@ function resultHeader(page, status) {
   return page.locator(viewer + ' [data-xmind-execution-locate="' + status + '"]');
 }
 
+async function openResultLinks(page, topic) {
+  await page.locator(viewer + ' [data-mind-search-input]').fill(topic);
+  await expect(node(page, topic)).toHaveClass(/xmind-search-active/);
+  await badge(page, topic).click({ button: 'right' });
+  const menu = page.locator('.xmind-node-context-menu.is-open');
+  await expect(menu.getByRole('button')).toHaveCount(1);
+  await menu.getByRole('button', { name: '添加链接', exact: true }).click();
+  return page.getByRole('dialog', { name: '执行结果链接', exact: true });
+}
+
+async function fillResultLinks(dialog, links) {
+  await dialog.getByRole('textbox').first().fill(links[0]);
+  for (const link of links.slice(1)) {
+    await dialog.getByRole('button', { name: '＋ 添加更多链接' }).click();
+    await dialog.getByRole('textbox').last().fill(link);
+  }
+}
+
+test('结果链接支持多条草稿、打开、校验、保存气泡和取消编辑', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await setup(page, makeFile(false));
+  await page.locator(viewer + ' [data-xmind-execution-toggle]').click();
+  const before = await readCases(page);
+  let dialog = await openResultLinks(page, '不产生怪弹A');
+  await fillResultLinks(dialog, ['https://issues.example.com/BUG-123', 'wiki.example.com/evidence']);
+  expect(await readCases(page)).toEqual(before);
+  await page.evaluate(() => { window.__openedResultLinks = []; window.open = (...args) => window.__openedResultLinks.push(args); });
+  await dialog.locator('[data-result-link-open]').last().click();
+  expect(await page.evaluate(() => window.__openedResultLinks)).toEqual([['https://wiki.example.com/evidence', '_blank', 'noopener,noreferrer']]);
+  await dialog.getByRole('textbox').first().fill('javascript:alert(1)');
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('第 1 条链接无效');
+  expect(await readCases(page)).toEqual(before);
+  await dialog.getByRole('textbox').first().fill('https://issues.example.com/BUG-123');
+  await page.screenshot({ path: testInfo.outputPath('result-links-dialog-light.png') });
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveText('2');
+  await page.screenshot({ path: testInfo.outputPath('result-links-badges.png') });
+  const saved = await readCases(page);
+  expect(saved[0].defectLinks.map((link) => link.url)).toEqual(['https://issues.example.com/BUG-123', 'wiki.example.com/evidence']);
+  expect(saved[0].actual).toBe('未执行');
+  expect(saved.slice(1)).toEqual(before.slice(1));
+  await badge(page, '不产生怪弹A').click();
+  dialog = page.getByRole('dialog', { name: '执行结果链接' });
+  await expect(dialog.getByRole('textbox')).toHaveCount(2);
+  await dialog.locator('[data-result-link-remove]').first().click();
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  expect(await readCases(page)).toEqual(saved);
+  await badge(page, '不产生怪弹A').focus();
+  await page.keyboard.press('Enter');
+  dialog = page.getByRole('dialog', { name: '执行结果链接' });
+  await expect(dialog).toBeVisible();
+  await dialog.locator('[data-result-link-remove]').first().click();
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveText('1');
+  await page.locator('#closeXmindStructureDrawerBtn').click();
+  await page.locator('[data-temp-defect-toggle][data-index="0"]').click();
+  await expect(page.locator('[data-temp-defect-link][data-index="0"]')).toHaveValue('wiki.example.com/evidence');
+});
+
+test('复用结果链接按子项切换，列表展开后在子项下方展示并共享编辑面板', async ({ page }, testInfo) => {
+  const file = makeFile(true);
+  file.cases[0].defectLinks = [{ id: 'common', url: 'https://common.example.com' }];
+  await setup(page, file);
+  await page.locator(viewer + ' [data-xmind-execution-toggle]').click();
+  await contextRow(page, '皮肤A').click();
+  let dialog = await openResultLinks(page, '不产生怪弹A');
+  await expect(dialog.locator('.result-links-scope')).toHaveText('皮肤A');
+  await fillResultLinks(dialog, ['https://a.example.com/1', 'https://a.example.com/2']);
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveText('2');
+  await contextRow(page, '皮肤B').click();
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveCount(0);
+  dialog = await openResultLinks(page, '不产生怪弹A');
+  await expect(dialog.locator('.result-links-scope')).toHaveText('皮肤B');
+  await fillResultLinks(dialog, ['https://b.example.com/1']);
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveText('1');
+  await contextRow(page, '皮肤A').click();
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveText('2');
+  await page.locator('#closeXmindStructureDrawerBtn').click();
+  const row = page.locator('[data-temp-case-row][data-index="0"]');
+  const rowHeight = (await row.boundingBox()).height;
+  await expect(row.locator('td.defect > *')).toHaveCount(1);
+  await expect(row.locator('[data-temp-result-links]')).toHaveCount(0);
+  await row.locator('[data-temp-reuse-panel]').click();
+  const panel = page.locator('[data-temp-reuse-panel-container][data-index="0"]');
+  const aEntry = panel.locator('.reuse-entry[data-detail="a-0"]');
+  const bEntry = panel.locator('.reuse-entry[data-detail="b-0"]');
+  await expect(aEntry.locator('.reuse-result-link')).toHaveCount(2);
+  await expect(bEntry.locator('.reuse-result-link')).toHaveText('https://b.example.com/1↗');
+  const linkButton = panel.locator('[data-temp-reuse-links]');
+  const addButton = panel.locator('[data-temp-reuse-add]');
+  const linkBox = await linkButton.boundingBox();
+  const addBox = await addButton.boundingBox();
+  expect(linkBox.x + linkBox.width).toBeLessThan(addBox.x);
+  expect(Math.abs(linkBox.y - addBox.y)).toBeLessThan(1);
+  expect(await linkButton.evaluate((el) => el.className)).toBe(await addButton.evaluate((el) => el.className));
+  await linkButton.click();
+  dialog = page.getByRole('dialog', { name: '执行结果链接' });
+  await expect(dialog.locator('[data-result-links-target] strong')).toHaveText(['皮肤A', '皮肤B']);
+  await dialog.locator('[data-result-links-target="1"]').click();
+  dialog = page.getByRole('dialog', { name: '执行结果链接' });
+  await expect(dialog.locator('.result-links-scope')).toHaveText('皮肤B');
+  await dialog.getByRole('textbox').fill('https://b.example.com/updated');
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(bEntry.locator('.reuse-result-link')).toHaveAttribute('href', 'https://b.example.com/updated');
+  const aLinks = aEntry.getByRole('button', { name: '编辑皮肤A的缺陷链接', exact: true });
+  await page.locator('[data-temp-reuse-status][data-detail="a-0"]').selectOption('阻塞');
+  await expect(aEntry.locator('.reuse-result-link')).toHaveCount(2);
+  await page.locator('[data-temp-reuse-text][data-detail="a-0"]').fill('皮肤A更新');
+  await page.locator('[data-temp-reuse-text][data-detail="a-0"]').blur();
+  await expect(aEntry.getByRole('button', { name: '编辑皮肤A更新的缺陷链接', exact: true })).toBeVisible();
+  await page.locator('[data-temp-reuse-text][data-detail="a-0"]').fill('皮肤A');
+  await page.locator('[data-temp-reuse-text][data-detail="a-0"]').blur();
+  await page.locator('[data-temp-reuse-status][data-detail="a-0"]').selectOption('通过');
+  await aLinks.click();
+  await expect(page.getByRole('dialog', { name: '执行结果链接' }).getByRole('textbox')).toHaveCount(2);
+  await page.keyboard.press('Escape');
+  await page.screenshot({ path: testInfo.outputPath('result-links-under-reuse-items.png'), fullPage: true });
+  await row.locator('[data-temp-reuse-panel]').click();
+  expect(Math.abs((await row.boundingBox()).height - rowHeight)).toBeLessThan(1);
+  await expect(page.locator('.reuse-result-links:visible')).toHaveCount(0);
+  await row.locator('[data-temp-defect-toggle]').click();
+  await expect(page.locator('[data-temp-defect-link][data-index="0"]')).toHaveValue('https://common.example.com');
+  const saved = (await readCases(page))[0];
+  expect(saved.defectLinks.map((link) => link.url)).toEqual(['https://common.example.com']);
+  expect(saved.reuseDetails.map((detail) => detail.defectLinks.map((link) => link.url))).toEqual([
+    ['https://a.example.com/1', 'https://a.example.com/2'], ['https://b.example.com/updated'],
+  ]);
+  expect(saved.reuseDetails.map((detail) => detail.status)).toEqual(['通过', '失败']);
+  await page.reload();
+  await page.waitForFunction(() => window.app && window.app._inited && window.app.tempExecApi);
+  await page.evaluate(() => window.app.tempExecApi.setTempExecActive('xmind-execution'));
+  expect((await readCases(page))[0].reuseDetails).toEqual(saved.reuseDetails);
+  await openMap(page);
+  await page.locator(viewer + ' [data-xmind-execution-toggle]').click();
+  await contextRow(page, '皮肤B').click();
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveText('1');
+  await page.locator(viewer + ' [data-mind-search-input]').fill('不产生怪弹A');
+  await badge(page, '不产生怪弹A').click();
+  dialog = page.getByRole('dialog', { name: '执行结果链接' });
+  await expect(dialog.getByRole('textbox')).toHaveValue('https://b.example.com/updated');
+  await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+  await page.screenshot({ path: testInfo.outputPath('result-links-dialog-dark.png') });
+  await dialog.locator('[data-result-link-remove]').click();
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveCount(0);
+  await contextRow(page, '皮肤A').click();
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveText('2');
+});
+
+test('列表展开区缺陷链接按钮可为指定子项添加多条链接，排除移除子项且保持主行紧凑', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  const file = makeFile(true);
+  file.cases[0].reuseDetails.push({ id: 'removed', text: '已移除子项', status: '失败', removed: true, defectLinks: [{ id: 'removed-link', url: 'https://removed.example.com' }] });
+  file.cases[1].reuseDetails = [];
+  await setup(page, file);
+  await page.locator('#closeXmindStructureDrawerBtn').click();
+  const row = page.locator('[data-temp-case-row][data-index="0"]');
+  await expect(row.locator('[data-temp-defect-toggle]')).toHaveText('缺陷链接');
+  await expect(row.locator('[data-temp-defect-toggle]')).not.toHaveClass(/filled/);
+  const beforeHeight = (await row.boundingBox()).height;
+  await row.locator('[data-temp-reuse-panel]').click();
+  let panel = page.locator('[data-temp-reuse-panel-container][data-index="0"]');
+  await expect(panel.locator('.reuse-result-links')).toHaveCount(0);
+  await panel.getByRole('button', { name: '缺陷链接', exact: true }).click();
+  let dialog = page.getByRole('dialog', { name: '执行结果链接' });
+  await expect(dialog.locator('[data-result-links-target] strong')).toHaveText(['皮肤A', '皮肤B']);
+  await dialog.locator('[data-result-links-target="1"]').click();
+  await fillResultLinks(dialog, ['https://issues.example.com/BUG-456', 'https://issues.example.com/very-long-path/' + 'a'.repeat(180)]);
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  const bEntry = panel.locator('.reuse-entry[data-detail="b-0"]');
+  await expect(bEntry.locator('.reuse-result-link')).toHaveCount(2);
+  await expect(row.locator('[data-temp-defect-toggle]')).toHaveText('链接已填');
+  await expect(row.locator('[data-temp-defect-toggle]')).toHaveClass(/filled/);
+  await row.locator('[data-temp-defect-toggle]').click();
+  const commonPanel = page.locator('[data-temp-defect-panel][data-index="0"]');
+  await expect(commonPanel).toBeVisible();
+  await expect(commonPanel.locator('.reuse-empty')).toHaveCount(0);
+  await expect(commonPanel.getByRole('button', { name: '＋ 添加通用链接' })).toBeVisible();
+  await row.locator('[data-temp-defect-toggle]').click();
+  await expect(panel).toHaveCount(0);
+  await row.locator('[data-temp-reuse-panel]').click();
+  await expect(panel.locator('.reuse-entry[data-detail="a-0"] .reuse-result-links')).toHaveCount(0);
+  const subitemBox = await bEntry.locator('input').first().boundingBox();
+  const linksBox = await bEntry.locator('.reuse-result-links').boundingBox();
+  expect(linksBox.y).toBeGreaterThanOrEqual(subitemBox.y + subitemBox.height);
+  expect(await bEntry.locator('.reuse-result-link').last().evaluate((el) => el.clientWidth <= 340)).toBe(true);
+  await expect(bEntry.locator('.reuse-result-link').first()).toHaveAttribute('target', '_blank');
+  await expect(bEntry.locator('.reuse-result-link').first()).toHaveAttribute('rel', 'noopener noreferrer');
+  await page.screenshot({ path: testInfo.outputPath('reuse-links-expanded-light.png'), fullPage: true });
+  await page.evaluate(() => document.documentElement.setAttribute('data-theme', 'dark'));
+  await page.screenshot({ path: testInfo.outputPath('reuse-links-expanded-dark.png'), fullPage: true });
+  await bEntry.getByRole('button', { name: '编辑皮肤B的缺陷链接' }).click();
+  dialog = page.getByRole('dialog', { name: '执行结果链接' });
+  await expect(dialog.locator('.result-links-scope')).toHaveText('皮肤B');
+  await dialog.locator('[data-result-link-remove]').first().click();
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(bEntry.locator('.reuse-result-link')).toHaveCount(1);
+  await row.locator('[data-temp-reuse-panel]').click();
+  expect(Math.abs((await row.boundingBox()).height - beforeHeight)).toBeLessThan(1);
+  await expect(row.locator('[data-temp-defect-toggle]')).toHaveText('链接已填');
+  await expect(row.locator('[data-temp-defect-toggle]')).toHaveClass(/filled/);
+  await expect(row.locator('td.defect > *')).toHaveCount(1);
+  await page.locator('[data-temp-case-row][data-index="1"] [data-temp-reuse-panel]').click();
+  panel = page.locator('[data-temp-reuse-panel-container][data-index="1"]');
+  await expect(panel.getByRole('button', { name: '缺陷链接', exact: true })).toBeDisabled();
+  await openMap(page);
+  await page.locator(viewer + ' [data-xmind-execution-toggle]').click();
+  await contextRow(page, '皮肤B').click();
+  await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveText('1');
+  await page.locator('#closeXmindStructureDrawerBtn').click();
+  await row.locator('[data-temp-reuse-panel]').click();
+  await bEntry.getByRole('button', { name: '编辑皮肤B的缺陷链接' }).click();
+  dialog = page.getByRole('dialog', { name: '执行结果链接' });
+  await dialog.locator('[data-result-link-remove]').click();
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(row.locator('[data-temp-defect-toggle]')).toHaveText('缺陷链接');
+  await expect(row.locator('[data-temp-defect-toggle]')).not.toHaveClass(/filled/);
+});
+
+test('外部缺陷链接按钮同步展开收起有链接的复用实际结果，并支持批量选择', async ({ page }) => {
+  const file = makeFile(true);
+  file.cases[0].reuseDetails[1].defectLinks = [{ id: 'b-link', url: 'https://b.example.com/issue' }];
+  file.cases[1].defectLinks = [{ id: 'common', url: 'https://common.example.com/issue' }];
+  file.cases[2].reuseDetails[0].removed = true;
+  file.cases[2].reuseDetails[0].defectLinks = [{ id: 'removed-link', url: 'https://removed.example.com' }];
+  file.cases[2].reuseDetails[1].defectLinks = [{ id: 'empty-link', url: '  ' }];
+  await setup(page, file);
+  await page.locator('#closeXmindStructureDrawerBtn').click();
+  const before = await readCases(page);
+  const rows = [0, 1, 2].map((index) => page.locator('[data-temp-case-row][data-index="' + index + '"]'));
+  const panel = (index) => page.locator('[data-temp-reuse-panel-container][data-index="' + index + '"]');
+  const common = (index) => page.locator('[data-temp-defect-panel][data-index="' + index + '"]');
+  await expect(panel(0)).toHaveCount(0);
+  await rows[0].locator('[data-temp-defect-toggle]').click();
+  await expect(common(0)).toBeVisible();
+  await expect(panel(0)).toBeVisible();
+  await expect(panel(0).locator('.reuse-entry[data-detail="b-0"] .reuse-result-link')).toHaveAttribute('href', 'https://b.example.com/issue');
+  await rows[0].locator('[data-temp-defect-toggle]').click();
+  await expect(common(0)).not.toBeVisible();
+  await expect(panel(0)).toHaveCount(0);
+  await rows[0].locator('[data-temp-reuse-panel]').click();
+  await expect(panel(0)).toBeVisible();
+  await rows[0].locator('[data-temp-defect-toggle]').click();
+  await expect(panel(0)).toBeVisible();
+  await rows[0].locator('[data-temp-defect-toggle]').click();
+  await expect(common(0)).not.toBeVisible();
+  await expect(panel(0)).toHaveCount(0);
+  await rows[0].locator('[data-temp-defect-toggle]').click();
+  await expect(panel(0)).toBeVisible();
+  await rows[1].locator('[data-temp-defect-toggle]').click();
+  await expect(common(1)).toBeVisible();
+  await expect(panel(1)).toHaveCount(0);
+  await rows[2].locator('[data-temp-defect-toggle]').click();
+  await expect(common(2)).toBeVisible();
+  await expect(panel(2)).toHaveCount(0);
+  await rows[0].locator('[data-temp-select]').check();
+  await rows[1].locator('[data-temp-select]').check();
+  await rows[1].locator('[data-temp-defect-toggle]').click();
+  await expect(common(0)).not.toBeVisible();
+  await expect(common(1)).not.toBeVisible();
+  await expect(panel(0)).toHaveCount(0);
+  await expect(panel(1)).toHaveCount(0);
+  await rows[1].locator('[data-temp-defect-toggle]').click();
+  await expect(common(0)).toBeVisible();
+  await expect(common(1)).toBeVisible();
+  await expect(panel(0)).toBeVisible();
+  await expect(panel(1)).toHaveCount(0);
+  expect(await readCases(page)).toEqual(before);
+});
+
+test('重复结构和折叠结果先选择具体用例，链接仅保存到所选用例', async ({ page }) => {
+  const file = makeFile(false);
+  file.cases = Array.from({ length: 3 }, () => Object.assign({}, file.cases[0]));
+  await setup(page, file);
+  await page.locator(viewer + ' [data-xmind-execution-toggle]').click();
+  let dialog = await openResultLinks(page, '不产生怪弹A');
+  await expect(dialog.locator('[data-result-links-target]')).toHaveCount(3);
+  await expect(dialog.getByRole('button', { name: '保存', exact: true })).toBeDisabled();
+  await dialog.locator('[data-result-links-target="1"]').click();
+  await fillResultLinks(dialog, ['https://second.example.com']);
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  const cases = await readCases(page);
+  expect(cases.map((item) => item.defectLinks.length)).toEqual([0, 1, 0]);
+  await page.locator(viewer + ' [data-mind-search-input]').fill('怪弹效果删除');
+  await node(page, '怪弹效果删除').locator('..').locator('me-epd').click();
+  await expect(badge(page, '怪弹效果删除').locator('.xmind-execution-link-count')).toHaveText('1');
+  await badge(page, '怪弹效果删除').click();
+  dialog = page.getByRole('dialog', { name: '执行结果链接' });
+  await expect(dialog.locator('[data-result-links-target]')).toHaveCount(3);
+  await dialog.locator('[data-result-links-target="1"]').click();
+  await expect(dialog.getByRole('textbox')).toHaveValue('https://second.example.com');
+});
+
+test('链接面板阻止已移除子项、已变更用例和外部更新的旧草稿写入', async ({ page }) => {
+  await setup(page, makeFile(true));
+  await page.locator(viewer + ' [data-xmind-execution-toggle]').click();
+  await contextRow(page, '皮肤A').click();
+  let dialog = await openResultLinks(page, '不产生怪弹A');
+  await fillResultLinks(dialog, ['https://stale.example.com']);
+  await page.evaluate(() => { window.app.tempExecApi.getTempExecFile('xmind-execution').cases[0].reuseDetails[0].removed = true; });
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('子项已移除');
+  expect((await readCases(page))[0].reuseDetails[0].defectLinks).toBeUndefined();
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  await page.evaluate(() => { window.app.tempExecApi.getTempExecFile('xmind-execution').cases[0].reuseDetails[0].removed = false; });
+  dialog = await openResultLinks(page, '不产生怪弹A');
+  await fillResultLinks(dialog, ['https://stale.example.com']);
+  await page.evaluate(() => { window.app.tempExecApi.getTempExecFile('xmind-execution').cases[0].reuseDetails[0].defectLinks = [{ id: 'external', url: 'https://external.example.com' }]; });
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('链接已被其他操作修改');
+  await page.evaluate(() => window.app.tempExecApi.getTempExecFile('xmind-execution').cases.reverse());
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(dialog.getByRole('alert')).toContainText('用例已变化');
+});
+
 async function expectLocatedCase(page, expected, index) {
   const located = page.locator(viewer + ' me-tpc.xmind-execution-located');
   await expect(located).toHaveCount(1);
@@ -723,7 +1043,7 @@ test('折叠节点显示汇总标记，展开后恢复末端标记且切换结�
   expect(Math.abs(before.x - after.x)).toBeLessThan(1);
   expect(Math.abs(before.y - after.y)).toBeLessThan(1);
   await badge(page, '不产生怪弹A').click({ button: 'right' });
-  await expect(page.locator('.xmind-node-context-menu.is-open').getByRole('button', { name: '阻塞', exact: true })).toBeVisible();
+  await expect(page.locator('.xmind-node-context-menu.is-open').getByRole('button', { name: '添加链接', exact: true })).toBeVisible();
 });
 
 test('大量复用子项在固定面板内滚动和切换，不移动导图视口', async ({ page }) => {
@@ -776,6 +1096,114 @@ test('完全相同的结构仍执行全部记录，空复用配置不允许写�
 });
 
 for (const reuse of [false, true]) {
+  test((reuse ? '复用' : '普通') + '结果链接通过 PATCH 保存、合并结果更新，刷新恢复且失败可重试', async ({ page }) => {
+    const file = makeFile(reuse);
+    const now = new Date().toISOString();
+    const patches = [];
+    let failWrites = false;
+    let holdNextWrite = false;
+    let releaseWrite;
+    const dbCases = file.cases.map((item, index) => Object.assign({}, item, {
+      id: 91001 + index, exec_set_id: 910, status: item.actual, precondition: item.preconditions,
+      reuse_details: item.reuseDetails, defect_links: [], order_no: index + 1, created_at: now, updated_at: now,
+    }));
+    await page.addInitScript(() => localStorage.setItem('tap-auth-token', 'xmind-links-mock'));
+    await page.route('**/*', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.hostname !== 'localhost' && url.hostname !== '127.0.0.1') return route.abort();
+      if (!url.pathname.startsWith('/api/')) return route.fallback();
+      const respond = (status, body) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) });
+      if (url.pathname === '/api/users/me') return respond(200, { id: 91, username: 'mock-executor', role: 'admin', level: 'leader' });
+      if (url.pathname === '/api/projects') return respond(200, [{ id: 9, name: '元气骑士' }]);
+      if (url.pathname === '/api/exec/sets') return respond(200, url.searchParams.get('status_filter') === 'archived' ? [] : [{
+        id: 910, project_id: 9, name: file.name, status: 'active', reuse_enabled: reuse, reuse_presets: file.reusePresets,
+        created_at: now, updated_at: now,
+      }]);
+      if (url.pathname === '/api/exec/sets/910/cases') return respond(200, dbCases);
+      if (/^\/api\/exec\/cases\/\d+$/.test(url.pathname) && route.request().method() === 'PATCH') {
+        const payload = JSON.parse(route.request().postData());
+        patches.push({ id: Number(url.pathname.split('/').pop()), payload });
+        if (failWrites) return respond(500, { detail: '模拟链接保存失败' });
+        if (holdNextWrite) {
+          holdNextWrite = false;
+          await new Promise((resolve) => { releaseWrite = resolve; });
+        }
+        const saved = dbCases.find((item) => item.id === patches[patches.length - 1].id);
+        Object.assign(saved, payload);
+        return respond(200, saved);
+      }
+      return respond(200, []);
+    });
+    async function loadAndOpen() {
+      await page.waitForFunction(() => window.app && window.app._inited && window.app.tempExecApi);
+      await page.evaluate(async () => {
+        await window.app.tempExecApi.loadTempExecState();
+        window.app.tempExecApi.setTempExecActive('910');
+      });
+      await openMap(page);
+      await page.locator(viewer + ' [data-xmind-execution-toggle]').click();
+      if (reuse) await contextRow(page, '皮肤A').click();
+    }
+    await page.goto(base + '/case-exec.html');
+    await loadAndOpen();
+    let dialog = await openResultLinks(page, '不产生怪弹A');
+    await fillResultLinks(dialog, ['https://saved.example.com/1', 'https://saved.example.com/2']);
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    // 与链接共享同一批 PATCH 时，结果更新也必须保留链接保存回调。
+    await page.evaluate((isReuse) => {
+      const api = window.app.tempExecApi;
+      const item = api.getTempExecFile('910').cases[0];
+      api.updateTempExecExecutionResults('910', [{ index: 0, item, detailId: isReuse ? 'a-0' : null }], '阻塞');
+    }, reuse);
+    await expect(dialog).toHaveCount(0);
+    expect(patches).toHaveLength(1);
+    expect(patches[0].id).toBe(91001);
+    const payload = patches[0].payload;
+    const links = reuse ? payload.reuse_details[0].defectLinks : payload.defect_links;
+    expect(links.map((link) => link.url)).toEqual(['https://saved.example.com/1', 'https://saved.example.com/2']);
+    if (reuse) {
+      expect(payload.reuse_details.map((detail) => detail.status)).toEqual(['阻塞', '失败']);
+      expect(payload.reuse_details[1].defectLinks).toBeUndefined();
+      expect(payload.defect_links).toBeUndefined();
+    } else expect(payload.status).toBe('阻塞');
+    await page.reload();
+    await loadAndOpen();
+    await expect(badge(page, '不产生怪弹A').locator('.xmind-execution-link-count')).toHaveText('2');
+    dialog = await openResultLinks(page, '不产生怪弹A');
+    await expect(dialog.getByRole('textbox').first()).toHaveValue('https://saved.example.com/1');
+    await dialog.getByRole('textbox').first().fill('https://retry.example.com');
+    failWrites = true;
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(dialog.getByRole('alert')).toContainText('模拟链接保存失败');
+    const failedItem = (await readCases(page, '910'))[0];
+    expect((reuse ? failedItem.reuseDetails[0] : failedItem).defectLinks[0].url).toBe('https://saved.example.com/1');
+    await expect(dialog.getByRole('textbox').first()).toHaveValue('https://retry.example.com');
+    failWrites = false;
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await expect(dialog).toHaveCount(0);
+    const savedItem = (await readCases(page, '910'))[0];
+    expect((reuse ? savedItem.reuseDetails[0] : savedItem).defectLinks[0].url).toBe('https://retry.example.com');
+    expect(patches).toHaveLength(3);
+    holdNextWrite = true;
+    await page.evaluate((isReuse) => {
+      const api = window.app.tempExecApi;
+      const item = api.getTempExecFile('910').cases[0];
+      api.updateTempExecExecutionResults('910', [{ index: 0, item, detailId: isReuse ? 'a-0' : null }], '通过');
+    }, reuse);
+    await expect.poll(() => patches.length).toBe(4);
+    dialog = await openResultLinks(page, '不产生怪弹A');
+    await dialog.getByRole('textbox').first().fill('https://ordered.example.com');
+    await dialog.getByRole('button', { name: '保存', exact: true }).click();
+    await page.waitForTimeout(450);
+    expect(patches).toHaveLength(4);
+    releaseWrite();
+    await expect(dialog).toHaveCount(0);
+    expect(patches).toHaveLength(5);
+    const ordered = patches[4].payload;
+    expect((reuse ? ordered.reuse_details[0].defectLinks : ordered.defect_links)[0].url).toBe('https://ordered.example.com');
+    if (reuse) expect(ordered.reuse_details.map((detail) => detail.status)).toEqual(['通过', '失败']);
+  });
+
   test((reuse ? '复用' : '普通') + '执行通过原有 PATCH 保存准确目标、刷新恢复并展示保存错误', async ({ page }) => {
     const file = makeFile(reuse);
     const patches = [];

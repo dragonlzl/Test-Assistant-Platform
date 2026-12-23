@@ -3,6 +3,7 @@ import concurrent.futures
 import copy
 import json
 import sqlite3
+from contextlib import closing
 import subprocess
 import unittest
 from pathlib import Path
@@ -73,6 +74,9 @@ class ExecutionReuseTest(unittest.TestCase):
         self.assertEqual(len({d['id'] for row in rows for d in row['reuse_details']}), 6)
         self.assertEqual(rows[0]['ai_operations'], ['child_added', 'executed'])
         self.assertEqual(rows[2]['ai_operations'], ['child_added'])
+        self.assertEqual(rows[0]['ai_execution_detail_ids'], [rows[0]['reuse_details'][1]['id']])
+        self.assertEqual(rows[1]['ai_execution_detail_ids'], [rows[1]['reuse_details'][0]['id']])
+        self.assertEqual(rows[2]['ai_execution_detail_ids'], [])
         self.assertTrue(all(row['status'] == '未执行' for row in rows))
 
         # Real result can be recorded using the generated child ID, with the existing tool.
@@ -80,6 +84,7 @@ class ExecutionReuseTest(unittest.TestCase):
             expected_updated_at=rows[0]['updated_at'], reuse_detail_id=rows[0]['reuse_details'][0]['id'],
             status='通过', reuse_note='人工已验证'))
         self.assertEqual(manual['status'], '通过')
+        self.assertEqual(set(manual['ai_execution_detail_ids']), {d['id'] for d in rows[0]['reuse_details']})
         self.tool('quick_execute_reuse', self.write(added), error='CONFLICT')
         current = self.context()
         changed = self.tool('update_execution_reuse_presets', self.write(current,
@@ -95,10 +100,10 @@ class ExecutionReuseTest(unittest.TestCase):
         # No structural library edits, history or auto-binding through generic PATCH.
         new_library = self.api('case-files/' + str(self.file_id) + '/items', token=self.c.web)
         for before, item in zip(original, new_library):
-            self.assertEqual(item['ai_operations'], next(row['ai_operations'] for row in after if row['case_item_id'] == item['id']))
+            self.assertEqual(item['ai_operations'], ['child_added'])
             for key in ('module', 'title', 'precondition', 'steps', 'expected', 'remark'):
                 self.assertEqual(item[key], before[key])
-        with sqlite3.connect(self.c.db_file) as db:
+        with closing(sqlite3.connect(self.c.db_file)) as db, db:
             self.assertGreater(db.execute('SELECT COUNT(*) FROM exec_case_history WHERE exec_case_id=?', (rows[0]['id'],)).fetchone()[0], 0)
 
     def test_child_added_is_distinct_and_survives_human_edits_and_later_ai_changes(self):
@@ -160,6 +165,7 @@ class ExecutionReuseTest(unittest.TestCase):
         rows = self.cases()
         self.assertEqual(rows[0]['status'], '不适用')
         self.assertEqual(rows[0]['ai_operations'], [])
+        self.assertEqual(rows[0]['ai_execution_detail_ids'], [])
         current = self.api(path + '/presets', 'PATCH', {'expected_revision': quick['revision'],
             'items': [{'preset_id': created['affected_preset_ids'][0], 'applicability': None}], 'quick_execute': True}, token=self.c.web)
         self.assertEqual(current['summary']['auto_cleared'], 1)
@@ -204,12 +210,12 @@ class ExecutionReuseTest(unittest.TestCase):
         self.tool('add_execution_reuse_presets', {**args, 'idempotency_key': str(uuid4())}, error='CONFLICT')
         self.tool('add_execution_reuse_presets', self.write(items=[{'text': 'Concurrent'}]), error='CONFLICT')
         before_context, before_rows = self.context(), self.cases()
-        with sqlite3.connect(self.c.db_file) as db:
+        with closing(sqlite3.connect(self.c.db_file)) as db, db:
             db.execute("CREATE TRIGGER fail_reuse_receipt BEFORE INSERT ON mcp_write_receipts BEGIN SELECT RAISE(ABORT, 'rollback'); END")
         try:
             self.tool('add_execution_reuse_presets', self.write(items=[self.item('Rollback')], quick_execute=True), error='CONFLICT')
         finally:
-            with sqlite3.connect(self.c.db_file) as db:
+            with closing(sqlite3.connect(self.c.db_file)) as db, db:
                 db.execute('DROP TRIGGER fail_reuse_receipt')
         self.assertEqual(self.context(), before_context)
         self.assertEqual(self.cases(), before_rows)
@@ -232,19 +238,19 @@ class ExecutionReuseTest(unittest.TestCase):
         self.assertEqual(self.context(), context)
         rows = self.cases()
         # A failure on a later case must roll back earlier child/history writes and the preset.
-        with sqlite3.connect(self.c.db_file) as db:
+        with closing(sqlite3.connect(self.c.db_file)) as db, db:
             db.execute('CREATE TRIGGER fail_reuse_case BEFORE UPDATE ON exec_cases WHEN NEW.id=' + str(rows[1]['id'])
                        + " BEGIN SELECT RAISE(ABORT, 'fixture failure'); END")
         try:
             self.api('exec/sets/' + str(self.exec_id) + '/reuse/presets', 'POST', {
                 'expected_revision': context['revision'], 'items': [self.item('Fail')]}, token=self.c.web, expected=409)
         finally:
-            with sqlite3.connect(self.c.db_file) as db:
+            with closing(sqlite3.connect(self.c.db_file)) as db, db:
                 db.execute('DROP TRIGGER fail_reuse_case')
         self.assertEqual(self.context(), context)
         self.assertEqual(self.cases(), rows)
         # Limit checks reject the whole batch before materializing any new children.
-        with sqlite3.connect(self.c.db_file) as db:
+        with closing(sqlite3.connect(self.c.db_file)) as db, db:
             db.execute('UPDATE exec_sets SET reuse_presets=? WHERE id=?',
                        (json.dumps([{'id': 'p'+str(i), 'text': str(i)} for i in range(99)]), self.exec_id))
         at_limit = self.context()

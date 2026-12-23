@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import tempfile
@@ -111,7 +112,15 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
         cls.process.terminate()
         cls.process.wait(timeout=10)
         cls.log.close()
-        cls.temp.cleanup()
+        # Windows can briefly retain a file handle after the test server exits.
+        for attempt in range(20):
+            try:
+                cls.temp.cleanup()
+                break
+            except PermissionError:
+                if attempt == 19:
+                    raise
+                time.sleep(.1)
 
     def api(self, path, method='GET', body=None, token=None, expected=200):
         status, value = http(self.base, '/api/' + path, method, body, token or self.admin)
@@ -171,7 +180,7 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
         listed = self.api('mcp-tokens', token=self.web)
         self.assertNotIn('token', listed[0])
         self.assertNotIn('token_hash', listed[0])
-        with sqlite3.connect(self.db_file) as db:
+        with closing(sqlite3.connect(self.db_file)) as db, db:
             digest = db.execute('select token_hash from mcp_tokens where id=?', (self.token_id,)).fetchone()[0]
             self.assertNotIn(self.token, digest)
         self.api('mcp-tokens/' + str(self.token_id), 'DELETE', token=self.web)
@@ -284,12 +293,12 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
             results = list(pool.map(lambda _: self.tool('create_version', args), range(4)))
         self.assertEqual(len({r['id'] for r in results}), 1)
         # Fail receipt insert after the reused route service has internally called commit.
-        with sqlite3.connect(self.db_file) as db:
+        with closing(sqlite3.connect(self.db_file)) as db, db:
             db.execute("CREATE TRIGGER fail_mcp_receipt BEFORE INSERT ON mcp_write_receipts BEGIN SELECT RAISE(ABORT, 'test rollback'); END")
         try:
             self.tool('create_version', self.write_args(name='must-rollback'), error='CONFLICT')
         finally:
-            with sqlite3.connect(self.db_file) as db:
+            with closing(sqlite3.connect(self.db_file)) as db, db:
                 db.execute('DROP TRIGGER fail_mcp_receipt')
         self.assertNotIn('must-rollback', [r['name'] for r in self.tool('list_versions', {'project_id': self.project})['items']])
 
@@ -312,11 +321,11 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
         self.assertEqual(result, self.tool('record_execution_result', args))
         flags = ['created', 'modified', 'executed']
         self.assertEqual(result['ai_operations'], flags)
-        self.assertEqual(self.tool('get_case_items', target)['items'][0]['ai_operations'], flags)
+        self.assertEqual(self.tool('get_case_items', target)['items'][0]['ai_operations'], ['created', 'modified'])
         # Public edit payloads cannot erase server-owned provenance.
         human = self.api('case-files/items/' + str(item['id']), 'PATCH',
                          {'title': '人工修改的标题', 'ai_operations': []}, token=self.web)
-        self.assertEqual(human['ai_operations'], flags)
+        self.assertEqual(human['ai_operations'], ['created', 'modified'])
         human_exec = self.api('exec/cases/' + str(row['id']), 'PATCH',
                               {'status': '通过', 'ai_operations': []}, token=self.web)
         self.assertEqual(human_exec['ai_operations'], flags)
@@ -348,13 +357,13 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
         # A failing receipt must roll back both content and provenance on linked records.
         execution = self.tool('create_execution_set', self.write_args(case_file_id=file['id']))['execution_set']
         row = self.tool('get_execution_cases', {'project_id': self.project, 'exec_set_id': execution['id']})['items'][0]
-        with sqlite3.connect(self.db_file) as db:
+        with closing(sqlite3.connect(self.db_file)) as db, db:
             db.execute("CREATE TRIGGER fail_ai_receipt BEFORE INSERT ON mcp_write_receipts BEGIN SELECT RAISE(ABORT, 'rollback'); END")
         try:
             self.tool('record_execution_result', self.write_args(case_id=row['id'], expected_updated_at=row['updated_at'],
                       status='失败', actual_result='页面未显示预期内容'), error='CONFLICT')
         finally:
-            with sqlite3.connect(self.db_file) as db:
+            with closing(sqlite3.connect(self.db_file)) as db, db:
                 db.execute('DROP TRIGGER fail_ai_receipt')
         self.assertEqual(self.tool('get_case_items', target)['items'][0]['ai_operations'], [])
         after = self.api('exec/sets/' + str(execution['id']) + '/cases', token=self.web)[0]
@@ -373,7 +382,7 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
                        {'module': '人工', 'title': '重新新增', 'expected': '正常'}, token=self.web, expected=201)
         self.assertEqual(new['ai_operations'], [])
         # Force the SQLite ID-reuse boundary even if other tests have allocated higher IDs.
-        with sqlite3.connect(self.db_file) as db:
+        with closing(sqlite3.connect(self.db_file)) as db, db:
             db.execute('update exec_cases set case_item_source_id=? where id=?', (new['id'], row['id']))
         updated = self.tool('record_execution_result', self.write_args(case_id=row['id'],
                             expected_updated_at=row['updated_at'], status='失败', actual_result='页面未显示预期内容'))
@@ -396,7 +405,7 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
                            expected_updated_at=unchanged['updated_at'], status='失败', actual_result='页面未显示预期内容'))
         self.assertEqual(result['ai_operations'], ['executed'])
         items = self.api('case-files/' + str(file['id']) + '/items', token=self.web)
-        self.assertEqual(next(item for item in items if item['id'] == row['case_item_id'])['ai_operations'], ['executed'])
+        self.assertEqual(next(item for item in items if item['id'] == row['case_item_id'])['ai_operations'], [])
 
     def test_permissions_live_changes_and_readonly(self):
         self.assertEqual([p['id'] for p in self.tool('list_projects')['items']], [self.project])
@@ -423,7 +432,7 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
         own = self.tool('create_execution_set', self.write_args(case_file_id=file['id']))['execution_set']
         ec = self.tool('get_execution_cases', {'project_id': self.project, 'exec_set_id': own['id']})['items'][0]
         # Simulate a previously detached complete execution case: result writes must not auto-bind or recreate library cases.
-        with sqlite3.connect(self.db_file) as db:
+        with closing(sqlite3.connect(self.db_file)) as db, db:
             db.execute('update exec_cases set case_item_id=NULL, case_item_source_id=NULL, title=? where id=?', ('detached', ec['id']))
         before = self.api('case-files/' + str(file['id']) + '/items', token=self.web)
         self.tool('record_execution_result', self.write_args(case_id=ec['id'], expected_updated_at=ec['updated_at'], status='通过'))
@@ -464,7 +473,7 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
         ec = self.tool('get_execution_cases', {'project_id': self.project, 'exec_set_id': own['id']})['items'][0]
         details = [{'id': 'a', 'text': 'A', 'status': '不适用', 'statusOrigin': 'auto-applicability'},
                    {'id': 'b', 'text': 'B', 'status': '未执行'}]
-        with sqlite3.connect(self.db_file) as db:
+        with closing(sqlite3.connect(self.db_file)) as db, db:
             db.execute('update exec_sets set reuse_enabled=1 where id=?', (own['id'],))
             db.execute('update exec_cases set reuse_details=? where id=?', (json.dumps(details), ec['id']))
         args = self.write_args(case_id=ec['id'], expected_updated_at=ec['updated_at'], status='通过')
@@ -503,7 +512,7 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
         self.tool('list_case_files', {'project_id': self.other_project})
         self.api('users/' + str(self.user), 'PATCH', {'role': 'user'})
         self.tool('list_case_files', {'project_id': self.other_project}, error='PERMISSION_DENIED')
-        with sqlite3.connect(self.db_file) as db:
+        with closing(sqlite3.connect(self.db_file)) as db, db:
             db.execute("update mcp_tokens set expires_at='2000-01-01' where id=?", (self.token_id,))
         self.assertEqual(self.rpc('ping')[0], 401)
 
@@ -524,7 +533,7 @@ uvicorn.run('backend.main:app', host='127.0.0.1', port=int(os.environ['TAP_MCP_T
                      '/styles/workspace-shell.css', '/styles/workspace-lists.css', '/caseTemplate/manifest.json'):
             self.assertEqual(http(self.base, path)[0], 200, path)
         self.tool('get_current_user')
-        with sqlite3.connect(self.db_file) as db:
+        with closing(sqlite3.connect(self.db_file)) as db, db:
             logs = db.execute("select detail from operation_logs where action='mcp_tool_call' and user_id=?", (self.user,)).fetchall()
         self.assertTrue(logs)
         self.assertNotIn(self.token, json.dumps(logs))

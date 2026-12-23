@@ -1115,3 +1115,16 @@ def apply_migrations(engine: Engine) -> None:
                     if "ai_operations" not in cols:
                         conn.execute(text("ALTER TABLE " + table + " ADD COLUMN ai_operations JSON NOT NULL DEFAULT '[]'"))
             mark_applied(30)
+
+        # v31: AI 执行只归属实际执行对象，按本对象日志修复旧的跨执行集误标。
+        if not _is_applied(conn, 31):
+            # sqlite3 的旧事务模式不会为 DDL 自动 BEGIN，显式开启以保证补列和修复一起回滚。
+            if conn.dialect.name == "sqlite" and not conn.connection.driver_connection.in_transaction:
+                conn.exec_driver_sql("BEGIN IMMEDIATE")
+            if "exec_cases" in tables:
+                cols = {c["name"] for c in insp.get_columns("exec_cases")}
+                if "ai_execution_detail_ids" not in cols:
+                    conn.execute(text("ALTER TABLE exec_cases ADD COLUMN ai_execution_detail_ids JSON NOT NULL DEFAULT '[]'"))
+            from .ai_execution_migration import repair_ai_execution_provenance
+            repair_ai_execution_provenance(conn)
+            mark_applied(31)

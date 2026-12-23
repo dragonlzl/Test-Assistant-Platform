@@ -3,6 +3,7 @@ import base64
 import concurrent.futures
 import io
 import sqlite3
+from contextlib import closing
 import unittest
 
 from PIL import Image
@@ -128,12 +129,12 @@ class ExecutionEvidenceTest(unittest.TestCase):
         self.assertEqual(len(row['failure_evidence']), 2)
         self.assertEqual(self.cases()[0]['failure_evidence'], row['failure_evidence'])
         row = self.cases()[0]
-        with sqlite3.connect(self.c.db_file) as db:
+        with closing(sqlite3.connect(self.c.db_file)) as db, db:
             db.execute("CREATE TRIGGER fail_evidence_receipt BEFORE INSERT ON mcp_write_receipts BEGIN SELECT RAISE(ABORT, 'test receipt failure'); END")
         try:
             self.tool('record_execution_result', self.write(row, actual_result='新的失败原因。'), error='CONFLICT')
         finally:
-            with sqlite3.connect(self.c.db_file) as db:
+            with closing(sqlite3.connect(self.c.db_file)) as db, db:
                 db.execute('DROP TRIGGER fail_evidence_receipt')
         self.assertEqual(self.cases()[0]['failure_evidence'], row['failure_evidence'])
         self.assertEqual(self.cases()[0]['updated_at'], row['updated_at'])

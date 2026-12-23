@@ -168,6 +168,7 @@ def mutate_reuse(db, user, exec_set_id, request, operation, from_mcp=False):
             counts["added_details"] += 1
         execution_changed = False
         if quick:
+            before_rules = copy.deepcopy(details)
             details, stats = apply_rules(details, {pid: by_id[pid] for pid in selected}, profile["key"], row)
             for key, value in stats.items():
                 counts[key] += value
@@ -189,7 +190,9 @@ def mutate_reuse(db, user, exec_set_id, request, operation, from_mcp=False):
             if added:
                 mark_ai_operation(db, row, "child_added")
             if execution_changed:
-                mark_ai_operation(db, row, "executed")
+                changed_ids = [str(after["id"]) for before, after in zip(before_rules, details)
+                               if isinstance(after, dict) and after.get("id") and before != after]
+                mark_ai_operation(db, row, "executed", changed_ids)
         counts["updated_cases"] += 1
     if next_presets != presets or counts["updated_cases"]:
         parent.reuse_presets = next_presets

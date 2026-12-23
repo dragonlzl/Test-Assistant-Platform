@@ -471,6 +471,7 @@ class ExecCaseOut(BaseModel):
     remark: Optional[str]
     ai_operations: List[Literal["created", "child_added", "modified", "executed"]] = Field(default_factory=list)
     failure_evidence: List[ExecFailureEvidenceSummary] = Field(default_factory=list)
+    ai_execution_detail_ids: List[str] = Field(default_factory=list)
     status: str
     order_no: int
     executor_id: Optional[int]

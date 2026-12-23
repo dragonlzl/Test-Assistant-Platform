@@ -1,6 +1,5 @@
 """Typed phase-one tools. Existing route services retain ownership of business writes."""
 import hashlib
-import copy
 import json
 from datetime import datetime, timezone
 from typing import List, Literal, Optional
@@ -13,7 +12,7 @@ from sqlalchemy import func, or_
 from . import models, schemas
 from .ai_operations import mark_ai_operation
 from .case_similarity import REVIEW_INSTRUCTIONS, SimilarityReview, check_additions
-from .execution_result_service import record_result
+from .execution_result_service import DefectLinkInput, LegacyDefectUrl, record_result
 from .execution_evidence import FailureEvidence
 from .execution_reuse_service import AddPresets, UpdatePresets, QuickExecute, get_reuse_context, mutate_reuse
 from .knowledge_access import accessible_sources, authorized_payload
@@ -99,6 +98,13 @@ VERSION = (Optional[int], Field(default=None, gt=0))
 QUERY = (str, Field(default="", max_length=200))
 EXPECTED = (datetime, Field(description="读取对象时返回的 updated_at；已被修改则返回 CONFLICT。"))
 STATUS = Literal["未执行", "通过", "失败", "阻塞", "不适用"]
+LINK_READ_GUIDE = "通用链接见 defect_links（{id,url} 数组）及旧 defect_link，复用子项见 reuse_details[].defectLinks。"
+LINK_WRITE_GUIDE = (
+    'defect_links 数组可传 URL 字符串或含 url 和可选 id 的对象，例如 ["https://bugs.example/1",{"url":"bugs.example/2"}]。'
+    "仅 HTTP(S)，无协议按 HTTPS 校验，每条最多 2048 字符。按原文去重，整组替换，[] 清空，省略保留，不传 null。"
+    "指定 reuse_detail_id 仅写该子项，否则替换通用链接并清除旧 defect_link。禁止同时传新旧字段。"
+    "仅补链接时省略 status 和其他结果字段，不新增失败凭证。追加前先用 get_execution_cases 读取并合并旧链接。"
+)
 SIMILARITY_REVIEW = (Optional[SimilarityReview], Field(default=None, description="首次调用不传。收到 CASE_REVIEW_REQUIRED 后展示对比并询问用户，再回传令牌和逐条选择，不能代替用户确认。"))
 
 register("get_current_user", "读取凭据对应的实际用户、角色及凭据是否只读。")
@@ -119,27 +125,31 @@ register("create_execution_set", "从用例文件创建个人执行集。已有�
          case_file_id=ID, version_id=VERSION)
 register("list_execution_sets", "分页列出自己的执行集；管理员可显式查看所有人员。", ProjectPage,
          version_id=VERSION, status_filter=(Literal["active", "archived", "all"], "active"), all_users=(bool, False))
-register("get_execution_cases", "分页读取执行明细；项目成员可读，写入仍按执行集所属用户限制。", ProjectPage,
+register("get_execution_cases", "分页读取执行明细；项目成员可读，写入仍按执行集所属用户限制。" + LINK_READ_GUIDE + "用各条 id、updated_at 调用 record_execution_result。", ProjectPage,
          exec_set_id=ID, status=(Optional[STATUS], None), query=QUERY)
-register("get_execution_reuse_context", "读取执行集复用预设、获取/解锁方式选项、用例数量和 revision；不返回用例正文。新增/配置/快速执行前先读取，不猜测 profile 或 value。", Input,
+register("get_execution_reuse_context", "读取执行集复用预设、获取/解锁方式选项、用例数量和 revision；用例正文、子项 ID 和缺陷链接请用 get_execution_cases 读取。新增/配置/快速执行前先读取，不猜测 profile 或 value。", Input,
          project_id=ID, exec_set_id=ID)
 register("add_execution_reuse_presets", "给执行中的复用执行集批量新增预设子项，自动追加到其每条执行用例。保留已有子项和人工结果，同名拒绝。可设置 applicability，并用 quick_execute 同时按方式设不适用；不会标通过。返回摘要及新 revision，不返回全部明细。", AddPresets, True,
          project_id=ID, exec_set_id=ID, idempotency_key=(str, Field(min_length=8, max_length=128)))
 register("update_execution_reuse_presets", "修改指定预设的获取/解锁方式，applicability=null 清除。quick_execute=true 同时对本次子项应用规则并恢复旧自动不适用；保留人工结果。须用最新 revision。", UpdatePresets, True,
          project_id=ID, exec_set_id=ID, idempotency_key=(str, Field(min_length=8, max_length=128)))
-register("quick_execute_reuse", "与网页快速执行相同：按预设获取/解锁方式将不匹配子项设为不适用；匹配项不标通过，旧自动不适用可恢复未执行，保留人工结果/备注/已移除子项。preset_ids 可限制范围；不运行被测程序。", QuickExecute, True,
+register("quick_execute_reuse", "与网页快速执行相同：按预设获取/解锁方式将不匹配子项设为不适用；匹配项不标通过，旧自动不适用可恢复未执行，保留人工结果/备注/缺陷链接/已移除子项。preset_ids 可限制范围；不运行被测程序。", QuickExecute, True,
          project_id=ID, exec_set_id=ID, idempotency_key=(str, Field(min_length=8, max_length=128)))
-register("record_execution_result", "记录实际测试结果、备注及缺陷链接；只能修改本人执行集（管理员除外）。失败时必须提供 failure_evidence.reason（兼容 actual_result），描述实际现象与预期差异；有截图须提交关键截图，可用 crop 裁剪，无截图只写明确简要原因。每次失败独立留证，人工改通过仍保留。复用用例必须指定 reuse_detail_id，凭证归属该子项，自动汇总状态，不修改用例内容。", Write, True,
-         case_id=ID, expected_updated_at=EXPECTED, status=(STATUS, ...),
+register("record_execution_result", "记录实际测试结果、备注及缺陷链接；只能修改本人执行集（管理员除外）。" + LINK_WRITE_GUIDE +
+         "失败时必须提供 failure_evidence.reason（兼容 actual_result），描述实际现象与预期差异；有截图须提交关键截图，可用 crop 裁剪，无截图只写明确简要原因。每次失败独立留证，人工改通过仍保留。复用用例提交状态时必须指定 reuse_detail_id，凭证归属该子项，自动汇总状态，不修改用例内容。", Write, True,
+         case_id=ID, expected_updated_at=EXPECTED,
+         status=(STATUS, Field(default_factory=lambda: None, description="记录结果时必填。仅修改 defect_links 时省略，不改变执行状态或执行人。")),
          actual_result=(Optional[str], Field(default=None, max_length=20000)),
          remark=(Optional[str], Field(default=None, max_length=10000)),
-         defect_link=(Optional[str], Field(default=None, max_length=2048)),
-         reuse_detail_id=(Optional[str], Field(default=None, min_length=1, max_length=255)),
+         defect_link=(Optional[LegacyDefectUrl], Field(default=None, description="旧版通用单值，随 status 提交 HTTP(S) URL，不能与 defect_links 同传。新请求请用 defect_links。")),
+         defect_links=(List[DefectLinkInput], Field(default_factory=list, description=LINK_WRITE_GUIDE,
+                      examples=[["https://bugs.example/1"], [{"url": "https://bugs.example/2"}], []])),
+         reuse_detail_id=(Optional[str], Field(default=None, min_length=1, max_length=255, description="取自当前执行用例未移除的 reuse_details[].id；复用用例只改通用链接时省略。")),
          reuse_note=(Optional[str], Field(default=None, max_length=10000)),
          failure_evidence=(Optional[FailureEvidence], None))
 register("get_execution_overview", "分页返回项目/版本按人员分组的执行统计；统计口径与网页执行总览一致（包含归档）。", ProjectPage, version_id=VERSION)
 register("list_archives", "分页查询有权限项目的历史归档。", ProjectPage, version_id=VERSION, query=QUERY)
-register("get_archive", "读取归档元信息和分页执行用例。", ProjectPage, exec_set_id=ID)
+register("get_archive", "读取归档元信息和分页执行用例。" + LINK_READ_GUIDE, ProjectPage, exec_set_id=ID)
 register("get_case_history", "分页查询用例文件变更历史，也支持已删除文件。", ProjectPage,
          file_name=(str, Field(min_length=1, max_length=255)), version_id=VERSION)
 register("list_missing_cases", "分页查询项目易漏用例及模块、分类。", ProjectPage, query=QUERY, module_id=(Optional[int], Field(default=None, gt=0)))
@@ -369,14 +379,14 @@ def execute_tool(name, a, db, user, token):
     if name == "record_execution_result":
         row = db.get(models.ExecCase, a.case_id)
         check_revision(row, a.expected_updated_at)
-        if a.defect_link and not a.defect_link.startswith(("https://", "http://")):
-            raise HTTPException(400, "缺陷链接必须是 http/https 地址")
-        fields = a.model_dump(include={"status", "actual_result", "remark", "defect_link"}, exclude_unset=True)
-        before = copy.deepcopy({key: getattr(row, key) for key in ("status", "actual_result", "remark", "defect_link", "reuse_details")})
-        evidence_count = len(row.failure_evidence)
+        supplied = a.model_fields_set
+        if {"defect_links", "defect_link"} <= supplied:
+            raise HTTPException(400, "defect_links 和旧 defect_link 不能同时提交")
+        if "status" not in supplied and ("defect_links" not in supplied or
+                supplied.intersection({"actual_result", "remark", "reuse_note", "failure_evidence"})):
+            raise HTTPException(400, "记录结果必须传 status；只改链接时仅传 defect_links 和定位字段")
+        fields = a.model_dump(include={"status", "actual_result", "remark", "defect_link", "defect_links"}, exclude_unset=True)
         result = record_result(db, user, row, fields, a.reuse_detail_id, a.reuse_note, a.failure_evidence)
-        if len(result.failure_evidence) != evidence_count or any(getattr(result, key) != value for key, value in before.items()):
-            mark_ai_operation(db, result, "executed")
         return dump(schemas.ExecCaseOut, result)
     if name == "get_execution_overview":
         return page_list(exec_routes.get_execution_overview(a.project_id, a.version_id, user, db), a)

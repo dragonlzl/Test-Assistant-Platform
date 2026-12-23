@@ -422,6 +422,7 @@ class ExecCase(Base):
     defect_links = Column(JSON, nullable=True)
     remark = Column(Text, nullable=True)
     ai_operations = Column(JSON, nullable=False, default=list, server_default="[]")
+    ai_execution_detail_ids = Column(JSON, nullable=False, default=list, server_default="[]")
     status = Column(String(32), nullable=False, default="未执行")
     order_no = Column(Integer, default=0, nullable=False)
     executor_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"))

@@ -36,13 +36,15 @@ RESOURCES = [
 ]
 FIELD_GUIDE = """用例字段：module、title、priority(P0/P1/P2)、precondition、steps、expected、remark。
 ai_operations 是只读的累计来源标识：created=AI新增、child_added=AI新增子项、modified=AI修改、executed=AI执行；由服务端记录，人工编辑不清空。
+executed 仅归属实际操作的当前执行用例，不传播到用例库、其他人员或新执行集。ai_execution_detail_ids 是只读的实际 AI 执行复用子项 ID 数组；不能据主行标识判断所有子项都由 AI 执行。
 风格指南中的 preconditions 对应 MCP 的 precondition；steps 是可换行的字符串，不是 XMind 的数组。
 执行状态：未执行、通过、失败、阻塞、不适用。不能把未实际执行的用例标为通过。
 所有业务工具按当前平台用户的实时项目及对象权限执行。project_id 不是身份凭据。
 新增及修改必须提供 idempotency_key；同一请求重试保持原参数和幂等键。
 修改携带读取时的 expected_updated_at；冲突后重新读取，不能盲目覆盖。
 create_execution_set 遇到已有活动执行集只返回现有对象，不同步或覆盖。
-record_execution_result 只记录结果；update_case_item 修改共享用例内容。
+record_execution_result 记录结果或单独维护缺陷链接；update_case_item 仅修改共享用例内容。
+缺陷链接先用 get_execution_cases 读取。record_execution_result 的 defect_links 示例为 ["https://bugs.example/1"]，整组替换，[] 清空，省略保留。仅改链接时省略 status 和其他结果字段。指定 reuse_detail_id 只写对应子项 defectLinks，否则写通用 defect_links 并清除旧 defect_link。追加须先合并目标已有链接，通用链接还要检查旧 defect_link。禁止同时提交新旧字段。
 MCP 失败必须留证：failure_evidence.reason 写明确简要的实际现象与预期差异（兼容 actual_result）；有截图须提供 failure_evidence.screenshot.data_url（PNG/JPEG/WebP base64，原图≤1MiB），优先关键截图，或提供 crop={x,y,width,height} 由服务端裁剪。无截图仅提供原因，不编造画面/根因。复用子项分别提交 reuse_detail_id 和凭证。凭证只追加，后续人工改通过仍保留，读取用例时 failure_evidence 返回只读摘要。
 复用子项：先 get_execution_reuse_context 读取预设、profile.options 和 revision；add_execution_reuse_presets 新增并同步到全部执行用例，update_execution_reuse_presets 设置或清除解锁方式。
 quick_execute_reuse 是网页的快速执行：只自动设置/恢复不适用并保留人工结果，不标记通过。复用写入携带 expected_revision；这些工具返回摘要，具体子项用 get_execution_cases 分页读取。
@@ -78,7 +80,7 @@ def tool_error(status, message):
 
 
 def audit_detail(token, name, args, request_id, client):
-    targets = {k: v for k, v in args.items() if k in ("project_id", "version_id", "case_file_id", "case_item_id", "case_id", "exec_set_id", "knowledge_base_id")}
+    targets = {k: v for k, v in args.items() if k in ("project_id", "version_id", "case_file_id", "case_item_id", "case_id", "exec_set_id", "knowledge_base_id", "reuse_detail_id")}
     return {"source": "mcp", "credential_id": token.id, "credential_name": token.name,
             "client": client[:200], "request_id": str(request_id)[:128], "tool": name, "targets": targets}
 

@@ -40,6 +40,7 @@
     var location = null;
     var centerFrame = 0;
     var centerTimer = 0;
+    var linkEditor = null;
 
     function clearLocatedNode() {
       if (centerFrame) window.cancelAnimationFrame(centerFrame);
@@ -132,7 +133,7 @@
       return (pathIndex.get(JSON.stringify(path || [])) || []).map(function(row) {
         var detail = file.reuseEnabled ? context.entries.get(row.index) : null;
         if (file.reuseEnabled && !detail) return null;
-        return { index: row.index, item: row.item, detailId: detail ? detail.id : null };
+        return { index: row.index, item: row.item, detailId: detail ? detail.id : null, reuseEnabled: Boolean(file.reuseEnabled) };
       }).filter(Boolean);
     }
 
@@ -223,7 +224,25 @@
           badge.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true" focusable="false">' + badgeIcons[descriptor.status] + '</svg>'
             + '<span class="xmind-execution-badge-label">' + escapeHtml(descriptor.label) + '</span>';
         }
-        badge.setAttribute('aria-label', '执行结果：' + descriptor.label);
+        var bubble = badge.querySelector('.xmind-execution-link-count');
+        if (descriptor.linkCount) {
+          if (!bubble) {
+            bubble = document.createElement('span');
+            bubble.className = 'xmind-execution-link-count';
+            badge.appendChild(bubble);
+          }
+          bubble.textContent = descriptor.linkCount;
+          badge.setAttribute('data-xmind-result-links', '');
+          badge.setAttribute('role', 'button');
+          badge.setAttribute('tabindex', '0');
+        } else {
+          if (bubble) bubble.remove();
+          badge.removeAttribute('data-xmind-result-links');
+          badge.removeAttribute('role');
+          badge.removeAttribute('tabindex');
+        }
+        badge.__tapExecutionPath = descriptor.path;
+        badge.setAttribute('aria-label', '执行结果：' + descriptor.label + (descriptor.linkCount ? '，' + descriptor.linkCount + ' 个链接，点击编辑' : ''));
         badge.title = descriptor.title;
       });
       // 首次添加或折叠展开后按新尺寸重连，结果切换使用固定宽度，无需重排。
@@ -249,10 +268,18 @@
               counts.set(result, (counts.get(result) || 0) + 1);
             });
             var detail = Array.from(counts.entries()).map(function(entry) { return entry[0] + ' ' + entry[1] + ' 条'; }).join('，');
+            var linkCount = descendants.reduce(function(total, row) {
+              var owner = file.reuseEnabled ? context.entries.get(row.index) : row.item;
+              return total + (owner && Array.isArray(owner.defectLinks) ? owner.defectLinks : []).filter(function(link) {
+                return link && String(link.url || '').trim();
+              }).length;
+            }, 0);
             badgeById.set(String(node.id), {
               status: status || 'missing',
               label: status === 'mixed' ? '结果不一' : (status || '无此子项'),
-              title: context.label + ' · ' + descendants.length + ' 条用例\n' + detail + '\n右键节点设置结果',
+              path: path,
+              linkCount: linkCount,
+              title: context.label + ' · ' + descendants.length + ' 条用例\n' + detail + '\n右键结果添加链接' + (linkCount ? '；点击编辑 ' + linkCount + ' 个链接' : ''),
             });
           }
           (Array.isArray(node.children) ? node.children : []).forEach(function(child) {
@@ -390,6 +417,8 @@
       if (!executing || editing || !meta) return [];
       var targets = targetsForPath(meta.path);
       meta.executionContextKey = selectedKey;
+      var badgeTarget = meta.interactionTarget && meta.interactionTarget.closest ? meta.interactionTarget.closest('.xmind-execution-badge') : null;
+      if (badgeTarget) return [{ id: 'result-add-links', label: '添加链接', disabled: !targets.length }];
       var related = pathIndex.get(JSON.stringify(meta.path || [])) || [];
       var all = related.length > 1;
       // 即使多个用例的结构完全相同，也按真实用例数展示批量操作。
@@ -406,6 +435,10 @@
     function onNodeAction(actionId, meta) {
       if (!executing || editing || destroyed || !meta) return;
       if (meta.executionContextKey !== selectedKey) return;
+      if (actionId === 'result-add-links') {
+        openResultLinks(meta.path);
+        return;
+      }
       var statusIndex = actionNames.indexOf(String(actionId || '').replace(/^execute-/, ''));
       if (statusIndex < 0 || String(actionId).indexOf('execute-') !== 0) return;
       try {
@@ -428,6 +461,34 @@
       syncButtons();
     }
 
+    function openResultLinks(path) {
+      if (!executing || editing || destroyed) return;
+      hideMenu();
+      linkEditor = window.app.tempExecResultLinks.open({
+        api: api,
+        fileId: options.fileId,
+        targets: targetsForPath(path),
+        escapeHtml: escapeHtml,
+        onSaved: function() {
+          if (destroyed) return;
+          message = '链接已保存';
+          messageError = false;
+          readContexts();
+          renderPanel();
+          paint();
+        },
+      });
+    }
+
+    function onBadgeInteraction(event) {
+      var badge = event.target && event.target.closest ? event.target.closest('[data-xmind-result-links]') : null;
+      if (!executing || !badge || !container.contains(badge)) return;
+      if (event.type === 'keydown' && event.key !== 'Enter' && event.key !== ' ') return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (event.type !== 'dblclick') openResultLinks(badge.__tapExecutionPath);
+    }
+
     function attach(mindInstance) {
       instance = mindInstance;
       var editGroup = container.querySelector('.xmind-edit-group');
@@ -444,6 +505,9 @@
       panel.setAttribute('aria-label', 'XMind 执行统计');
       container.appendChild(panel);
       panel.addEventListener('click', onPanelClick);
+      document.addEventListener('click', onBadgeInteraction, true);
+      document.addEventListener('dblclick', onBadgeInteraction, true);
+      document.addEventListener('keydown', onBadgeInteraction, true);
       if (instance.bus && typeof instance.bus.addListener === 'function') instance.bus.addListener('linkDiv', decorateNodes);
       if (typeof ResizeObserver !== 'undefined') {
         resizeObserver = new ResizeObserver(syncPanelPosition);
@@ -454,6 +518,10 @@
     }
 
     function destroy() {
+      if (linkEditor) linkEditor.close();
+      document.removeEventListener('click', onBadgeInteraction, true);
+      document.removeEventListener('dblclick', onBadgeInteraction, true);
+      document.removeEventListener('keydown', onBadgeInteraction, true);
       executing = false;
       clearLocatedNode();
       hideMenu();
